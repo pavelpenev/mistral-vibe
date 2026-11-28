@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from pydantic import ValidationError
 
 from vibe.app_server._model import ProtocolModel, validate_backend_wire, validate_wire
+from vibe.app_server._session_resources import read_session_state
 from vibe.app_server._streaming import finish_event_queue
 from vibe.app_server._turn_input import session_content_blocks
 from vibe.app_server.client import AppServerClient, AppServerConnectionClosed
@@ -44,6 +45,7 @@ from vibe.app_server.models import (
     PublicHistoryEntry,
     PublicQueuedTurn,
     PublicSessionState,
+    PublicTurn,
     PublicTurnQueue,
     PublicTurnStatus,
     ResourceContentBlock,
@@ -132,6 +134,43 @@ class _StreamClosed:
 class _PublishedEvent:
     generation: int
     event: AppServerEvent
+    foreground: _ForegroundEvents | None = None
+
+
+class _ForegroundEvents:
+    """One-slot acknowledged mailbox for one ACP foreground turn."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.inbox: asyncio.Queue[_QueuedEvent] = asyncio.Queue(maxsize=1)
+        self._ack: asyncio.Future[bool] | None = None
+
+    async def offer(self, item: _PublishedEvent) -> bool:
+        if self.closed:
+            return False
+        loop = asyncio.get_running_loop()
+        ack = loop.create_future()
+        self._ack = ack
+        self.inbox.put_nowait(item)
+        try:
+            return await ack
+        finally:
+            if self._ack is ack:
+                self._ack = None
+
+    async def receive(self) -> _QueuedEvent:
+        item = await self.inbox.get()
+        if self._ack is not None and not self._ack.done():
+            self._ack.set_result(True)
+        return item
+
+    def close(self, error: Exception | None = None) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self._ack is not None and not self._ack.done():
+            self._ack.set_result(False)
+        finish_event_queue(self.inbox, _StreamClosed(error))
 
 
 type _QueuedEvent = _PublishedEvent | _StreamClosed
@@ -190,6 +229,8 @@ class AppServerSession:  # noqa: PLR0904
         self.resources = AppServerResources(resource_connection, self._state)
         self._event_generation = 0
         self._consumed_turn_id: str | None = None
+        self._ordered_event_routing = False
+        self._foreground_owner: _ForegroundEvents | None = None
         self._starting_turn = False
         self._turn_started = asyncio.Event()
         self._turn_started.set()
@@ -355,6 +396,7 @@ class AppServerSession:  # noqa: PLR0904
         user_display_content: UserDisplayContent | None = None,
         mention_stats: MentionStats | None = None,
         injected: bool = False,
+        on_completed: Callable[[PublicTurn], None] | None = None,
     ) -> AsyncGenerator[AppServerEvent]:
         return self._run_turn(
             "turn/start",
@@ -368,10 +410,15 @@ class AppServerSession:  # noqa: PLR0904
                 mention_stats=mention_stats,
             ),
             TurnStartResponse,
+            on_completed=on_completed,
         )
 
     def retry(
-        self, expected_turn_id: str, instructions: str = ""
+        self,
+        expected_turn_id: str,
+        instructions: str = "",
+        *,
+        on_completed: Callable[[PublicTurn], None] | None = None,
     ) -> AsyncGenerator[AppServerEvent]:
         return self._run_turn(
             "turn/retry",
@@ -381,13 +428,16 @@ class AppServerSession:  # noqa: PLR0904
                 instructions=instructions,
             ),
             TurnRetryResponse,
+            on_completed=on_completed,
         )
 
-    async def _run_turn(
+    async def _run_turn(  # noqa: PLR0912, PLR0915
         self,
         method: str,
         params: TurnStartParams | TurnRetryParams,
         response_model: type[TurnStartResponse] | type[TurnRetryResponse],
+        *,
+        on_completed: Callable[[PublicTurn], None] | None = None,
     ) -> AsyncGenerator[AppServerEvent]:
         if self.turn_active:
             raise RuntimeError("A turn is already running")
@@ -395,20 +445,36 @@ class AppServerSession:  # noqa: PLR0904
         # during attach waits for the turn to surface (see interrupt()).
         self._starting_turn = True
         self._turn_started.clear()
+        foreground_owner = _ForegroundEvents() if self._ordered_event_routing else None
+        if foreground_owner is not None:
+            self._foreground_owner = foreground_owner
+
         try:
             client = await self._ensure_attached()
             response = validate_wire(
                 response_model, await client.request(method, params)
             )
+            self._state.projection.begin_turn(response.turn)
             turn = response.turn
-            self._state.projection.begin_turn(turn)
             self._consumed_turn_id = turn.id
+            turn_generation = self._event_generation
+        except BaseException:
+            if foreground_owner is not None:
+                foreground_owner.close()
+                if self._foreground_owner is foreground_owner:
+                    self._foreground_owner = None
+            raise
         finally:
             self._starting_turn = False
             self._turn_started.set()
         try:
+            event_queue = (
+                foreground_owner.receive
+                if foreground_owner is not None
+                else self._events.get
+            )
             while True:
-                item = await self._events.get()
+                item = await event_queue()
                 if isinstance(item, _StreamClosed):
                     raise item.error or RuntimeError(
                         "App-server event stream closed unexpectedly"
@@ -418,43 +484,72 @@ class AppServerSession:  # noqa: PLR0904
                 event = item.event
                 if isinstance(event, TurnCompleted) and event.turn.id == turn.id:
                     self._consumed_turn_id = None
+                    if foreground_owner is not None:
+                        foreground_owner.close()
                     await self.resources.runtime.refresh()
                     if event.turn.status is PublicTurnStatus.FAILED:
                         raise AppServerTurnError(event.turn.error)
+                    if on_completed is not None:
+                        on_completed(event.turn)
                     return
                 yield event
         except asyncio.CancelledError:
-            with suppress(Exception):
-                await asyncio.wait_for(
-                    self.interrupt(), timeout=_INTERRUPT_ON_CANCEL_TIMEOUT_SECONDS
-                )
+            if (
+                turn.session_id == self.session_id
+                and turn_generation == self._event_generation
+            ):
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        self._interrupt_turn(self.session_id, turn.id),
+                        timeout=_INTERRUPT_ON_CANCEL_TIMEOUT_SECONDS,
+                    )
             raise
         finally:
             if self._consumed_turn_id == turn.id:
                 self._consumed_turn_id = None
+            if foreground_owner is not None:
+                foreground_owner.close()
+                if self._foreground_owner is foreground_owner:
+                    self._foreground_owner = None
 
-    async def events(self) -> AsyncGenerator[AppServerEvent]:
-        await self._ensure_attached()
-        while True:
-            item = await self._unsolicited_events.get()
-            if isinstance(item, _StreamClosed):
-                if self._closing:
-                    # Intentional shutdown: end the stream cleanly instead of
-                    # raising. A connection dropped during teardown is expected,
-                    # and the failed reconnect/resume it may trigger must not be
-                    # surfaced to consumers as an error.
-                    return
-                raise item.error or RuntimeError(
-                    "App-server event stream closed unexpectedly"
-                )
-            if item.generation != self._event_generation:
-                continue
-            event = item.event
-            if isinstance(event, TurnCompleted):
-                await self.resources.runtime.refresh()
+    async def events(
+        self, *, ordered_ready: asyncio.Event | None = None
+    ) -> AsyncGenerator[AppServerEvent]:
+        """Yield unsolicited events; ACP is the sole ordered consumer."""
+        try:
+            if ordered_ready is not None:
+                self._ordered_event_routing = True
+                ordered_ready.set()
+            await self._ensure_attached()
+            while True:
+                item = await self._unsolicited_events.get()
+                if isinstance(item, _StreamClosed):
+                    if self._closing:
+                        return
+                    raise item.error or RuntimeError(
+                        "App-server event stream closed unexpectedly"
+                    )
                 if item.generation != self._event_generation:
                     continue
-            yield event
+                if ordered_ready is not None:
+                    owner = item.foreground
+                    if owner is not None:
+                        if await owner.offer(item):
+                            continue
+                        if item.generation != self._event_generation:
+                            continue
+                event = item.event
+                if isinstance(event, TurnCompleted):
+                    await self.resources.runtime.refresh()
+                    if item.generation != self._event_generation:
+                        continue
+                yield event
+        finally:
+            if ordered_ready is not None:
+                self._ordered_event_routing = False
+                if self._foreground_owner is not None:
+                    self._foreground_owner.close()
+                    self._foreground_owner = None
 
     async def enqueue(
         self,
@@ -576,8 +671,6 @@ class AppServerSession:  # noqa: PLR0904
         queue_item_id: str | None = None,
         edit_id: UUID | None = None,
     ) -> PublicQueuedTurn:
-        client = await self._ensure_attached()
-        entry_content = session_content_blocks(message, images, resources)
         request_idempotency_key = idempotency_key
         if request_idempotency_key is None:
             request_idempotency_key = (
@@ -585,17 +678,38 @@ class AppServerSession:  # noqa: PLR0904
                 if queue_item_id is not None
                 else message_entry_id or str(uuid4())
             )
+        return await self.write_queued_entries(
+            [
+                TurnUserInputEntry(
+                    entry_id=message_entry_id,
+                    content=session_content_blocks(message, images, resources),
+                )
+            ],
+            idempotency_key=request_idempotency_key,
+            queue_item_id=queue_item_id,
+            edit_id=edit_id,
+        )
+
+    async def write_queued_entries(
+        self,
+        entries: list[TurnInputEntry],
+        *,
+        idempotency_key: str,
+        queue_item_id: str | None = None,
+        edit_id: UUID | None = None,
+    ) -> PublicQueuedTurn:
+        """Write one or more entries to the native turn queue."""
+        if edit_id is not None and queue_item_id is None:
+            raise ValueError("edit_id requires queue_item_id")
+        client = await self._ensure_attached()
         request_session_id = self.session_id
-        entries: list[TurnInputEntry] = [
-            TurnUserInputEntry(entry_id=message_entry_id, content=entry_content)
-        ]
         if queue_item_id is None:
             response = validate_wire(
                 TurnEnqueueResponse,
                 await client.request(
                     "session/turn/enqueue",
                     TurnEnqueueParams(
-                        idempotency_key=request_idempotency_key,
+                        idempotency_key=idempotency_key,
                         session_id=request_session_id,
                         entries=entries,
                     ),
@@ -607,7 +721,7 @@ class AppServerSession:  # noqa: PLR0904
                 await client.request(
                     "session/turn/queue/replace",
                     TurnQueueReplaceParams(
-                        idempotency_key=request_idempotency_key,
+                        idempotency_key=idempotency_key,
                         session_id=request_session_id,
                         queue_item_id=queue_item_id,
                         entries=entries,
@@ -620,7 +734,7 @@ class AppServerSession:  # noqa: PLR0904
                 await client.request(
                     "session/turn/queue/edit/save",
                     TurnQueueEditSaveParams(
-                        idempotency_key=request_idempotency_key,
+                        idempotency_key=idempotency_key,
                         session_id=request_session_id,
                         queue_item_id=queue_item_id,
                         edit_id=edit_id,
@@ -670,6 +784,17 @@ class AppServerSession:  # noqa: PLR0904
             response.queue, after_event_id=after_event_id
         )
 
+    async def read_state_snapshot(
+        self, *, session_id: str | None = None, history_limit: int | None = None
+    ) -> PublicSessionState:
+        """Read session state with optional bounded history and no turns."""
+        client = await self._ensure_attached()
+        return await read_session_state(
+            client,
+            self.session_id if session_id is None else session_id,
+            history_limit=history_limit,
+        )
+
     async def steer_queued_turn(
         self, queue_item_id: str, expected_turn_id: str
     ) -> TurnQueueSteerResponse:
@@ -692,9 +817,8 @@ class AppServerSession:  # noqa: PLR0904
             raise RuntimeError("Queued steering changed the active turn identity")
         return response
 
-    async def remove_queued_turn(self, queue_item_id: str) -> bool:
+    async def discard_queued_turn(self, queue_item_id: str) -> None:
         client = await self._ensure_attached()
-        was_queued = any(item.id == queue_item_id for item in self.turn_queue.items)
         validate_wire(
             TurnQueueRemoveResponse,
             await client.request(
@@ -704,6 +828,11 @@ class AppServerSession:  # noqa: PLR0904
                 ),
             ),
         )
+
+    async def remove_queued_turn(self, queue_item_id: str) -> bool:
+        client = await self._ensure_attached()
+        was_queued = any(item.id == queue_item_id for item in self.turn_queue.items)
+        await self.discard_queued_turn(queue_item_id)
         snapshot = validate_wire(
             SessionReadResponse,
             await client.request(
@@ -789,8 +918,10 @@ class AppServerSession:  # noqa: PLR0904
         )
         return [HistoryEntryAdded(entry) for entry in response.entries]
 
-    async def interrupt(self) -> None:
-        active_turn_id = self._active_public_turn_id()
+    async def interrupt(self, *, foreground_only: bool = False) -> None:
+        active_turn_id = (
+            self._consumed_turn_id if foreground_only else self._active_public_turn_id()
+        )
         if active_turn_id is None and self._starting_turn:
             # The turn is still in its prologue, so there is no turn id yet;
             # wait for it to surface instead of dropping the cancel.
@@ -799,9 +930,16 @@ class AppServerSession:  # noqa: PLR0904
                     self._turn_started.wait(),
                     timeout=_INTERRUPT_WAIT_FOR_TURN_START_SECONDS,
                 )
-            active_turn_id = self._active_public_turn_id()
+            active_turn_id = (
+                self._consumed_turn_id
+                if foreground_only
+                else self._active_public_turn_id()
+            )
         if active_turn_id is None:
             return
+        await self._interrupt_turn(self.session_id, active_turn_id)
+
+    async def _interrupt_turn(self, session_id: str, turn_id: str) -> None:
         client = await self._ensure_attached()
         try:
             validate_wire(
@@ -809,7 +947,7 @@ class AppServerSession:  # noqa: PLR0904
                 await client.request(
                     "turn/interrupt",
                     TurnInterruptParams(
-                        session_id=self.session_id, expected_turn_id=active_turn_id
+                        session_id=session_id, expected_turn_id=turn_id
                     ),
                     wait_for_incoming=True,
                 ),
@@ -889,6 +1027,9 @@ class AppServerSession:  # noqa: PLR0904
     def _advance_event_generation(self) -> None:
         self._event_generation += 1
         self._consumed_turn_id = None
+        if self._foreground_owner is not None:
+            self._foreground_owner.close()
+            self._foreground_owner = None
         self._starting_turn = False
         self._callback_sessions.clear()
 
@@ -915,6 +1056,7 @@ class AppServerSession:  # noqa: PLR0904
                 )
         await self._connection.close()
         if self._message_task is not None:
+            self._message_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._message_task
             self._message_task = None
@@ -1156,11 +1298,24 @@ class AppServerSession:  # noqa: PLR0904
             self._close_event_streams(error)
 
     def _close_event_streams(self, error: Exception | None = None) -> None:
+        self._event_generation += 1
+        if self._foreground_owner is not None:
+            self._foreground_owner.close(error)
+            self._foreground_owner = None
         closed = _StreamClosed(error)
         for queue in (self._events, self._unsolicited_events):
             finish_event_queue(queue, closed)
 
     async def _publish_event(self, event: AppServerEvent) -> None:
+        if self._ordered_event_routing:
+            # Tag before turn/start's response so the single ACP consumer can
+            # preserve the native notification order across that boundary.
+            await self._unsolicited_events.put(
+                _PublishedEvent(
+                    self._event_generation, event, foreground=self._foreground_owner
+                )
+            )
+            return
         if isinstance(event, TurnCompleted) and event.turn.id == self._consumed_turn_id:
             self._consumed_turn_id = None
             await self._events.put(_PublishedEvent(self._event_generation, event))

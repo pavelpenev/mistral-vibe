@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from vibe.acp.commands.registry import AcpCommandRegistry
+from vibe.acp.exceptions import InvalidRequestError
 from vibe.app_server.session import AppServerSession
 from vibe.observability.logging import logger
 
@@ -27,6 +29,18 @@ class AcpSession:
         self._closed = False
         self._close_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._prompt_cancelled: asyncio.Event | None = None
+
+    @contextmanager
+    def foreground_prompt(self) -> Iterator[asyncio.Event]:
+        if self._prompt_cancelled is not None:
+            raise InvalidRequestError("An ACP prompt is already running")
+        cancelled = asyncio.Event()
+        self._prompt_cancelled = cancelled
+        try:
+            yield cancelled
+        finally:
+            self._prompt_cancelled = None
 
     def spawn(self, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task[None] | None:
         if not self._accepting_tasks:
@@ -38,9 +52,12 @@ class AcpSession:
         return task
 
     async def cancel_prompt(self) -> None:
-        if not self.app_server.turn_active:
+        if self._prompt_cancelled is not None:
+            self._prompt_cancelled.set()
+            await self.app_server.interrupt(foreground_only=True)
             return
-        await self.app_server.interrupt()
+        if self.app_server.turn_active:
+            await self.app_server.interrupt()
 
     async def close(self) -> None:
         async with self._close_lock:

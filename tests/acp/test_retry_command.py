@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 from acp.schema import AgentMessageChunk, TextContentBlock
 import pytest
@@ -131,6 +131,6 @@ async def test_retry_the_server_refuses_says_there_is_nothing_to_retry() -> None
         session.id, [TextContentBlock(type="text", text="/retry")]
     )
 
-    app_server.retry.assert_called_once_with("turn-1", "")
+    app_server.retry.assert_called_once_with("turn-1", "", on_completed=ANY)
     assert response.stop_reason == "end_turn"
     assert _agent_messages(client) == ["No failed or interrupted response to retry."]

@@ -313,6 +313,34 @@ async def test_vibe_acp_initialize_and_new_session(vibe_home_dir: Path) -> None:
         assert initialize_response.protocol_version == PROTOCOL_VERSION
         assert initialize_response.agent_info.name == "@mistralai/mistral-vibe"
         assert initialize_response.agent_info.title == "Mistral Vibe"
+        assert initialize_response.agent_capabilities.field_meta["context"] == {
+            "version": 1
+        }
+        assert initialize_response.agent_capabilities.field_meta["background"] == {
+            "version": 1
+        }
+        assert initialize_response.agent_capabilities.field_meta["queue"] == {
+            "version": 2,
+            "methods": [
+                "read",
+                "prepare",
+                "enqueue",
+                "replace",
+                "remove",
+                "edit/start",
+                "edit/save",
+                "edit/cancel",
+                "edit/abandon",
+                "steer",
+                "resume",
+            ],
+            "notifications": ["updated"],
+        }
+        assert initialize_response.agent_capabilities.field_meta["subagents"] == {
+            "version": 1,
+            "methods": ["list", "history"],
+            "notifications": ["updated"],
+        }
 
         config_schema = await asyncio.wait_for(
             conn.ext_method("config/schema", {}), timeout=_STEP_TIMEOUT_S
@@ -325,7 +353,36 @@ async def test_vibe_acp_initialize_and_new_session(vibe_home_dir: Path) -> None:
             timeout=_STEP_TIMEOUT_S,
         )
 
+        assert await asyncio.wait_for(
+            conn.ext_method("subagents/list", {"sessionId": session.session_id}),
+            timeout=_STEP_TIMEOUT_S,
+        ) == {"children": []}
+
         assert session.session_id
+
+        processes = await asyncio.wait_for(
+            conn.ext_method("background/list", {"sessionId": session.session_id}),
+            timeout=_STEP_TIMEOUT_S,
+        )
+        assert processes == {"processes": []}
+
+        queue_response = await asyncio.wait_for(
+            conn.ext_method("queue/read", {"sessionId": session.session_id}),
+            timeout=_STEP_TIMEOUT_S,
+        )
+        assert queue_response["activeTurnId"] is None
+        assert queue_response["queue"]["items"] == []
+
+        context_response = await asyncio.wait_for(
+            conn.ext_method("context/read", {"sessionId": session.session_id}),
+            timeout=_STEP_TIMEOUT_S,
+        )
+        breakdown = context_response["breakdown"]
+        assert breakdown["measured"] is False
+        assert breakdown["usedTokens"] == 0
+        assert breakdown["totalCharacters"] == 0
+        assert breakdown["categories"] == []
+        assert breakdown["contextWindow"] >= breakdown["compactionThreshold"] > 0
     finally:
         await _terminate_process(proc, _stderr_path(vibe_home_dir))
 

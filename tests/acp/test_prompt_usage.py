@@ -60,6 +60,15 @@ async def test_prompt_response_reports_this_turns_usage_not_session_totals() -> 
         before=_stats(prompt=1000, completion=200, cached=400),
         after=_stats(prompt=1300, completion=250, cached=500),
     )
+    app_server = cast(Any, session.app_server)
+
+    async def update_stats_during_feedback(*_args: Any, **_kwargs: Any) -> bool:
+        app_server.resources.runtime.stats = _stats(
+            prompt=5000, completion=900, cached=1200
+        )
+        return False
+
+    app_server.resources.feedback.should_show.side_effect = update_stats_during_feedback
 
     response = await agent.prompt(
         session.id, [TextContentBlock(type="text", text="hello")]

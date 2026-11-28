@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -130,9 +130,19 @@ def _stub_callback_answer_failing_with(
         ),
         state=OpenCallbackState(),
     )
+    completed = PublicTurn(
+        id="turn-1",
+        session_id=session.id,
+        status=PublicTurnStatus.INTERRUPTED,
+        started_at=1,
+        completed_at=2,
+    )
 
-    async def events(*_args: Any, **_kwargs: Any) -> AsyncIterator[AppServerEvent]:
+    async def events(
+        *_args: Any, on_completed: Callable[[PublicTurn], None], **_kwargs: Any
+    ) -> AsyncIterator[AppServerEvent]:
         yield CallbackRequested(callback)
+        on_completed(completed)
 
     app_server = cast(Any, session.app_server)
     app_server.act = MagicMock(side_effect=events)
@@ -141,15 +151,6 @@ def _stub_callback_answer_failing_with(
             ProtocolError(code=answer_error, message="Callback is closed: question-1")
         )
     )
-    app_server.state.turns = [
-        PublicTurn(
-            id="turn-1",
-            session_id=session.id,
-            status=PublicTurnStatus.INTERRUPTED,
-            started_at=1,
-            completed_at=2,
-        )
-    ]
     cast(Any, agent.client).create_elicitation = AsyncMock(
         return_value=CancelElicitationResponse(action="cancel")
     )

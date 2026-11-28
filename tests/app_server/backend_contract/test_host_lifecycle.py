@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from unittest.mock import call, patch
 
 import httpx
 import pytest
@@ -231,6 +232,19 @@ async def test_host_catalog_paginates_persisted_sessions_and_selects_the_latest(
     ]
 
     assert set(session_ids).issubset(page_ids)
+    cwd = first_page.items[0].cwd
+
+    host = backend_contract_persistent_connection.host
+    with patch.object(
+        host, "list_sessions_page", side_effect=[first_page, second_page]
+    ) as list_sessions_page:
+        listed = await host.list_sessions(cwd)
+
+    assert [session.id for session in listed] == page_ids
+    assert list_sessions_page.await_args_list == [
+        call(cwd=cwd, cursor=None),
+        call(cwd=cwd, cursor=first_page.next_cursor),
+    ]
 
     continued = await backend_contract_persistent_connection.host.continue_session()
     try:

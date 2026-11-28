@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial, wraps
+import json
 from pathlib import Path
 import signal
 import sys
@@ -74,6 +75,12 @@ from acp.schema import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from vibe import __version__
+from vibe.acp._queue import QUEUE_METHODS, handle_queue_request
+from vibe.acp._subagents import (
+    SubagentsHistoryRequest,
+    read_child_history,
+    update_notification_payload,
+)
 from vibe.acp.acp_logger import acp_message_observer
 from vibe.acp.auth import (
     AcpAuthController,
@@ -127,14 +134,21 @@ from vibe.app_server._auth_context import OnboardingContextReader
 from vibe.app_server._integration_resources import MCPResource
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server._service_resources import VoiceNotificationListener
+from vibe.app_server._session_resources import SessionResource
 from vibe.app_server.events import (
     AppServerEvent,
     CallbackRequested,
+    HistoryEntryAdded,
     ServerWarning,
+    SessionCompacted,
+    SessionContextCleared,
+    SessionSnapshot,
     SessionUpdated,
     StatsUpdated,
     TurnCompleted,
+    TurnQueueUpdated,
     TurnRetrying,
+    TurnStarted,
 )
 from vibe.app_server.host import AppServerHost
 from vibe.app_server.local import (
@@ -155,6 +169,7 @@ from vibe.app_server.models import (
     PathGrantScope,
     PublicCallbackEntry,
     PublicError,
+    PublicMessageEntry,
     PublicRetryCategory,
     PublicTurn,
     TokenUsage,
@@ -172,6 +187,8 @@ from vibe.app_server.protocol import (
     VOICE_NARRATION_PREP_METHOD,
     VOICE_TRANSCRIPTION_DELTA_METHOD,
     AppServerResponseError,
+    BackgroundProcessOutputParams,
+    BackgroundProcessStopParams,
     CallbackKind,
     CallbackResultError,
     ClientCapabilities as AppServerClientCapabilities,
@@ -196,7 +213,12 @@ from vibe.app_server.session import AppServerSession, AppServerTurnError
 from vibe.core.utils.signals import waking_loop_on_signals
 from vibe.observability.logging import logger
 from vibe.observability.sentry import capture_sentry_exception, set_sentry_tags
-from vibe.questions import UserAnswer, UserQuestionRequest, UserQuestionResult
+from vibe.questions import (
+    QuestionChoice,
+    UserAnswer,
+    UserQuestionRequest,
+    UserQuestionResult,
+)
 from vibe.setup.auth.onboarding_context import OnboardingContext
 from vibe.user_content import UserDisplayContent, UserResource
 
@@ -278,6 +300,16 @@ type _ElicitationProperty = (
 )
 
 
+def _elicitation_option(
+    choice: QuestionChoice, *, quote_label: bool = False
+) -> EnumOption:
+    label = (
+        json.dumps(choice.label, ensure_ascii=False) if quote_label else choice.label
+    )
+    title = f"{label} — {choice.description}" if choice.description else label
+    return EnumOption(const=choice.label, title=title)
+
+
 def _build_elicitation_schema(request: UserQuestionRequest) -> ElicitationSchema:
     properties: dict[str, _ElicitationProperty] = {}
     for index, question in enumerate(request.questions):
@@ -285,9 +317,13 @@ def _build_elicitation_schema(request: UserQuestionRequest) -> ElicitationSchema
         # We do not enforce enum matching on response so client can add that option everywhere
         # Alternative is adding custom sentinel values
         key = f"q{index}"
-        options = [
-            EnumOption(const=opt.label, title=opt.label) for opt in question.options
-        ]
+        options = [_elicitation_option(option) for option in question.options]
+        if len({option.title for option in options}) != len(options):
+            # Quote the whole question so a third label cannot match a quoted title.
+            options = [
+                _elicitation_option(option, quote_label=True)
+                for option in question.options
+            ]
         if question.multi_select:
             properties[key] = ElicitationMultiSelectPropertySchema(
                 type="array",
@@ -641,6 +677,20 @@ class VibeAcpAgent(AcpAgent):
             agent_capabilities=AgentCapabilities(
                 load_session=True,
                 mcp_capabilities=McpCapabilities(http=True, sse=False),
+                field_meta={
+                    "context": {"version": 1},
+                    "background": {"version": 1},
+                    "queue": {
+                        "version": 2,
+                        "methods": list(QUEUE_METHODS),
+                        "notifications": ["updated"],
+                    },
+                    "subagents": {
+                        "version": 1,
+                        "methods": ["list", "history"],
+                        "notifications": ["updated"],
+                    },
+                },
                 prompt_capabilities=PromptCapabilities(
                     audio=False, embedded_context=True, image=True
                 ),
@@ -781,8 +831,15 @@ class VibeAcpAgent(AcpAgent):
             cwd=cwd.resolve(),
             commands=commands,
         )
+        ordered_ready = asyncio.Event()
+        event_stream = app_server.events(ordered_ready=ordered_ready)
+        session.spawn(self._forward_unsolicited_events(session, event_stream))
+        try:
+            await ordered_ready.wait()
+        except BaseException:
+            await session.close()
+            raise
         self.sessions[session.id] = session
-        session.spawn(self._forward_unsolicited_events(session))
         session.spawn(self._warm_up(session))
         session.spawn(self._send_initial_commands(session))
         return session
@@ -854,11 +911,14 @@ class VibeAcpAgent(AcpAgent):
         )
         await self._command_controller.message(session, message)
 
-    async def _forward_unsolicited_events(self, session: AcpSession) -> None:
-        async for event in session.app_server.events():
-            await self._forward_event(session, event)
-            if isinstance(event, TurnCompleted):
-                self._send_usage_update(session)
+    async def _forward_unsolicited_events(
+        self, session: AcpSession, event_stream: AsyncGenerator[AppServerEvent]
+    ) -> None:
+        async with aclosing(event_stream):
+            async for event in event_stream:
+                await self._forward_event(session, event)
+                if isinstance(event, TurnCompleted):
+                    self._send_usage_update(session)
 
     async def _forward_event(
         self,
@@ -867,6 +927,11 @@ class VibeAcpAgent(AcpAgent):
         *,
         omit_user_message_id: str | None = None,
     ) -> None:
+        if self._client_meta_flag("subagentUpdates"):
+            if payload := update_notification_payload(session, event):
+                await self.client.ext_notification("subagents/updated", payload)
+        if self._client_meta_flag("queueUpdates"):
+            await self._forward_queue_event(session, event)
         if isinstance(event, CallbackRequested):
             try:
                 await self._answer_callback(session, event.callback)
@@ -901,6 +966,42 @@ class VibeAcpAgent(AcpAgent):
             await self.client.session_update(session_id=session.id, update=update)
         if isinstance(event, StatsUpdated):
             self._send_usage_update(session)
+
+    async def _forward_queue_event(
+        self, session: AcpSession, event: AppServerEvent
+    ) -> None:
+        payload: dict[str, object]
+        if isinstance(
+            event, SessionSnapshot | SessionContextCleared | SessionCompacted
+        ):
+            payload = {"sessionId": session.id, "reset": True}
+        elif (
+            isinstance(event, HistoryEntryAdded)
+            and isinstance(event.entry, PublicMessageEntry)
+            and event.entry.role == "user"
+            and event.entry.source == "turn_steer"
+            and event.entry.turn_id is not None
+        ):
+            payload = {
+                "sessionId": session.id,
+                "steered": {"entryId": event.entry.id, "turnId": event.entry.turn_id},
+            }
+        elif isinstance(event, TurnStarted | TurnCompleted):
+            turn = event.turn
+            payload = {"sessionId": session.id}
+            if turn.queue_item_id is not None:
+                payload.update({
+                    "queueItemId": turn.queue_item_id,
+                    "turnId": turn.id,
+                    "status": turn.status.value,
+                })
+                if turn.input_entry_id is not None:
+                    payload["entryId"] = turn.input_entry_id
+        elif isinstance(event, TurnQueueUpdated):
+            payload = {"sessionId": session.id}
+        else:
+            return
+        await self.client.ext_notification("queue/updated", payload)
 
     async def _send_retrying(self, session: AcpSession, event: TurnRetrying) -> None:
         notification = SessionRetryingNotification(
@@ -970,39 +1071,69 @@ class VibeAcpAgent(AcpAgent):
             )
         except AppServerResponseError as exc:
             raise InvalidRequestError(exc.error.message) from exc
-        match command_result:
-            case PromptResponse() as response:
-                return response
-            case RetryTurn(turn_id=turn_id, instructions=instructions):
-                start_turn = partial(session.app_server.retry, turn_id, instructions)
-            case None:
-                self._record_skill_command(session, content.text)
-                turn_input = await self._prepare_turn_input(
-                    session, content, message_id=message_id, display=display
-                )
-                start_turn = partial(
-                    session.app_server.act,
-                    turn_input.text,
-                    client_message_id=turn_input.client_message_id,
-                    auto_title=turn_input.auto_title,
-                    images=turn_input.images,
-                    resources=turn_input.resources,
-                    user_display_content=turn_input.user_display_content,
-                    mention_stats=turn_input.mention_stats,
-                )
+        if isinstance(command_result, PromptResponse):
+            return command_result
+        with session.foreground_prompt() as cancelled:
+            return await self._run_prompt_turn(
+                session,
+                command_result,
+                content,
+                message_id,
+                display,
+                cancelled,
+                echo_prompt,
+            )
 
-        async def run_turn() -> None:
-            async with aclosing(start_turn()) as events:
+    async def _run_prompt_turn(
+        self,
+        session: AcpSession,
+        command_result: RetryTurn | None,
+        content: ProjectedPrompt,
+        message_id: str,
+        display: UserDisplayContent | None,
+        cancelled: asyncio.Event,
+        echo_prompt: bool,
+    ) -> PromptResponse:
+        if isinstance(command_result, RetryTurn):
+            start_turn = partial(
+                session.app_server.retry,
+                command_result.turn_id,
+                command_result.instructions,
+            )
+        else:
+            self._record_skill_command(session, content.text)
+            turn_input = await self._prepare_turn_input(
+                session, content, message_id=message_id, display=display
+            )
+            start_turn = partial(
+                session.app_server.act,
+                turn_input.text,
+                client_message_id=turn_input.client_message_id,
+                auto_title=turn_input.auto_title,
+                images=turn_input.images,
+                resources=turn_input.resources,
+                user_display_content=turn_input.user_display_content,
+                mention_stats=turn_input.mention_stats,
+            )
+        usage_at_start = session.app_server.resources.runtime.stats.token_usage
+        if cancelled.is_set():
+            return PromptResponse(
+                stop_reason="cancelled", usage=self._usage(session, usage_at_start)
+            )
+        completed_turn: PublicTurn | None = None
+
+        def on_completed(turn: PublicTurn) -> None:
+            nonlocal completed_turn
+            completed_turn = turn
+
+        try:
+            async with aclosing(start_turn(on_completed=on_completed)) as events:
                 async for event in events:
                     await self._forward_event(
                         session,
                         event,
                         omit_user_message_id=None if echo_prompt else message_id,
                     )
-
-        usage_at_start = session.app_server.resources.runtime.stats.token_usage
-        try:
-            await run_turn()
         except asyncio.CancelledError:
             if self._client_connection_closed():
                 # Connection teardown: the client is gone and the sender is
@@ -1028,11 +1159,11 @@ class VibeAcpAgent(AcpAgent):
             _report_unexpected_error(exc, "session/prompt")
             raise InternalError(str(exc)) from exc
         self._send_usage_update(session)
-        turn = next(reversed(session.app_server.state.turns or []), None)
-        if (stop_reason := _early_stop_reason(turn)) is not None:
+        if (stop_reason := _early_stop_reason(completed_turn)) is not None:
             return PromptResponse(
                 stop_reason=stop_reason, usage=self._usage(session, usage_at_start)
             )
+        usage = self._usage(session, usage_at_start)
         show_feedback = await session.app_server.resources.feedback.should_show(
             pending_user_messages=1
         )
@@ -1040,7 +1171,7 @@ class VibeAcpAgent(AcpAgent):
             await session.app_server.resources.feedback.record("asked")
         return PromptResponse(
             stop_reason="end_turn",
-            usage=self._usage(session, usage_at_start),
+            usage=usage,
             field_meta={"show_feedback_prompt": True} if show_feedback else None,
         )
 
@@ -1195,8 +1326,14 @@ class VibeAcpAgent(AcpAgent):
     async def list_sessions(
         self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
     ) -> ListSessionsResponse:
-        del cursor, kwargs
-        saved = await (await self._host_resources()).list_sessions(cwd=cwd)
+        del kwargs
+        host = await self._host_resources()
+        try:
+            page = await host.list_sessions_page(cwd=cwd, cursor=cursor)
+        except AppServerResponseError as exc:
+            if exc.error.code is ProtocolErrorCode.INVALID_PARAMS:
+                raise InvalidRequestError(str(exc)) from exc
+            raise
         return ListSessionsResponse(
             sessions=[
                 SessionInfo(
@@ -1209,8 +1346,9 @@ class VibeAcpAgent(AcpAgent):
                         item.updated_at / 1000, UTC
                     ).isoformat(),
                 )
-                for item in saved
-            ]
+                for item in page.items
+            ],
+            next_cursor=page.next_cursor,
         )
 
     @override
@@ -1334,6 +1472,13 @@ class VibeAcpAgent(AcpAgent):
             raise
 
     async def _handle_ext_method(self, method: str, params: dict) -> dict:  # noqa: PLR0912
+        handlers = {
+            "background": self._background_extension,
+            "queue": self._queue_extension,
+            "subagents": self._subagents_extension,
+        }
+        if handler := handlers.get(method.partition("/")[0]):
+            return await handler(method, params)
         match method:
             case "auth/status":
                 report = await self._auth.status_report()
@@ -1383,15 +1528,14 @@ class VibeAcpAgent(AcpAgent):
                     ),
                 )
                 result = {}
+            case "context/read":
+                result = await self._read_context(params)
             case _ if method.startswith("loops/"):
                 result = await self._loops_extension(method, params)
             case "session/delete":
-                try:
-                    request = SessionDeleteRequest.model_validate(params)
-                except ValidationError as exc:
-                    raise InvalidRequestError(
-                        f"Invalid ACP session delete request: {exc}"
-                    ) from exc
+                request = self._extension_request(
+                    SessionDeleteRequest, params, "session delete"
+                )
                 await self._delete_session(request.session_id)
                 result = {}
             case "trust/status" | "trust/decision":
@@ -1418,6 +1562,134 @@ class VibeAcpAgent(AcpAgent):
             case _:
                 raise NotImplementedMethodError(method)
         return result
+
+    async def _read_context(self, params: dict) -> dict:
+        try:
+            request = SessionIdRequest.model_validate(params)
+        except ValidationError as exc:
+            raise InvalidRequestError(
+                f"Invalid ACP session context request: {exc}"
+            ) from exc
+        session = self._get_session(request.session_id)
+        try:
+            context_response = (
+                await session.app_server.resources.sessions.read_context()
+            )
+        except AppServerResponseError as exc:
+            if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                raise SessionNotFoundError(request.session_id) from exc
+            if exc.error.code in {
+                ProtocolErrorCode.NOT_IMPLEMENTED,
+                ProtocolErrorCode.METHOD_NOT_FOUND,
+            }:
+                raise NotImplementedMethodError("context/read") from exc
+            raise
+        return context_response.model_dump(mode="json", by_alias=True)
+
+    async def _queue_extension(self, method: str, params: dict) -> dict:
+        suffix = method.removeprefix("queue/")
+        if suffix not in QUEUE_METHODS:
+            raise NotImplementedMethodError(method)
+        request = self._extension_request(SessionIdRequest, params, "queue")
+        app_server = self._get_session(request.session_id).app_server
+        try:
+            return await handle_queue_request(suffix, app_server, params)
+        except AppServerResponseError as exc:
+            if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                raise SessionNotFoundError(request.session_id) from exc
+            raise
+
+    async def _background_extension(self, method: str, params: dict) -> dict:
+        try:
+            match method:
+                case "background/list":
+                    request = self._extension_request(
+                        SessionIdRequest, params, "background"
+                    )
+                    resource = self._session_resource(request.session_id)
+                    try:
+                        processes = await resource.list_background_processes()
+                    except AppServerResponseError as exc:
+                        if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                            raise SessionNotFoundError(request.session_id) from exc
+                        raise
+                    return {
+                        "processes": [
+                            process.model_dump(mode="json", by_alias=True)
+                            for process in processes
+                        ]
+                    }
+                case "background/output":
+                    request = self._extension_request(
+                        BackgroundProcessOutputParams, params, "background"
+                    )
+                    resource = self._session_resource(request.session_id)
+                    response = await resource.read_background_process_output(
+                        request.process_id,
+                        from_end=request.from_end,
+                        cursor=request.cursor,
+                        wait_ms=request.wait_ms,
+                        max_bytes=request.max_bytes,
+                    )
+                case "background/stop":
+                    request = self._extension_request(
+                        BackgroundProcessStopParams, params, "background"
+                    )
+                    resource = self._session_resource(request.session_id)
+                    response = await resource.stop_background_process(
+                        request.process_id
+                    )
+                case _:
+                    raise NotImplementedMethodError(method)
+        except AppServerResponseError as exc:
+            if exc.error.code in {
+                ProtocolErrorCode.NOT_FOUND,
+                ProtocolErrorCode.INVALID_PARAMS,
+            }:
+                raise InvalidRequestError(exc.error.message) from exc
+            if exc.error.code in {
+                ProtocolErrorCode.NOT_IMPLEMENTED,
+                ProtocolErrorCode.METHOD_NOT_FOUND,
+            }:
+                raise NotImplementedMethodError(method) from exc
+            raise
+        return response.model_dump(mode="json", by_alias=True)
+
+    async def _subagents_extension(self, method: str, params: dict) -> dict:
+        match method.removeprefix("subagents/"):
+            case "list":
+                request = self._extension_request(
+                    SessionIdRequest, params, "subagents list"
+                )
+                resource = self._session_resource(request.session_id)
+                return {
+                    "children": [
+                        child.model_dump(mode="json", by_alias=True)
+                        for child in resource.state.child_sessions
+                    ]
+                }
+            case "history":
+                request = self._extension_request(
+                    SubagentsHistoryRequest, params, "subagents history"
+                )
+                app_server = self._get_session(request.session_id).app_server
+                return await read_child_history(app_server, request)
+            case _:
+                raise NotImplementedMethodError(method)
+
+    @staticmethod
+    def _extension_request[RequestT: BaseModel](
+        model: type[RequestT], params: dict, label: str
+    ) -> RequestT:
+        try:
+            return model.model_validate(
+                params, by_alias=True, by_name=False, extra="ignore"
+            )
+        except ValidationError as exc:
+            raise InvalidRequestError(f"Invalid ACP {label} request: {exc}") from exc
+
+    def _session_resource(self, session_id: str) -> SessionResource:
+        return self._get_session(session_id).app_server.resources.sessions
 
     async def _voice_extension(self, method: str, params: dict) -> dict:
         # Voice runs on the app server now: the session's voice resource owns
