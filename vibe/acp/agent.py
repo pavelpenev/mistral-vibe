@@ -1116,9 +1116,11 @@ class VibeAcpAgent(AcpAgent):
                 mention_stats=turn_input.mention_stats,
             )
         usage_at_start = session.app_server.resources.runtime.stats.token_usage
+        # A session refresh can already include a promoted queue turn.
+        usage_at_end = usage_at_start
         if cancelled.is_set():
             return PromptResponse(
-                stop_reason="cancelled", usage=self._usage(session, usage_at_start)
+                stop_reason="cancelled", usage=self._usage(usage_at_start, usage_at_end)
             )
         completed_turn: PublicTurn | None = None
 
@@ -1129,6 +1131,8 @@ class VibeAcpAgent(AcpAgent):
         try:
             async with aclosing(start_turn(on_completed=on_completed)) as events:
                 async for event in events:
+                    if isinstance(event, StatsUpdated):
+                        usage_at_end = event.params.stats.token_usage
                     await self._forward_event(
                         session,
                         event,
@@ -1144,13 +1148,14 @@ class VibeAcpAgent(AcpAgent):
             # Turn-level cancel: the client still waits for the prompt request
             # to settle, so the "cancelled" response must be delivered.
             return PromptResponse(
-                stop_reason="cancelled", usage=self._usage(session, usage_at_start)
+                stop_reason="cancelled", usage=self._usage(usage_at_start, usage_at_end)
             )
         except AppServerTurnError as exc:
             if exc.error.code == TurnErrorCode.RESPONSE_TOO_LONG:
                 self._send_usage_update(session)
                 return PromptResponse(
-                    stop_reason="max_tokens", usage=self._usage(session, usage_at_start)
+                    stop_reason="max_tokens",
+                    usage=self._usage(usage_at_start, usage_at_end),
                 )
             raise await _turn_error_reply(session, exc.error) from exc
         except Exception as exc:
@@ -1159,11 +1164,9 @@ class VibeAcpAgent(AcpAgent):
             _report_unexpected_error(exc, "session/prompt")
             raise InternalError(str(exc)) from exc
         self._send_usage_update(session)
+        usage = self._usage(usage_at_start, usage_at_end)
         if (stop_reason := _early_stop_reason(completed_turn)) is not None:
-            return PromptResponse(
-                stop_reason=stop_reason, usage=self._usage(session, usage_at_start)
-            )
-        usage = self._usage(session, usage_at_start)
+            return PromptResponse(stop_reason=stop_reason, usage=usage)
         show_feedback = await session.app_server.resources.feedback.should_show(
             pending_user_messages=1
         )
@@ -2175,13 +2178,13 @@ class VibeAcpAgent(AcpAgent):
             make_thinking_response(config),
         ]
 
-    def _usage(self, session: AcpSession, at_start: TokenUsage) -> Usage:
-        usage = session.app_server.resources.runtime.stats.token_usage
-        cached = max(0, usage.cached_input_tokens - at_start.cached_input_tokens)
+    @staticmethod
+    def _usage(at_start: TokenUsage, at_end: TokenUsage) -> Usage:
+        cached = max(0, at_end.cached_input_tokens - at_start.cached_input_tokens)
         return Usage(
-            input_tokens=max(0, usage.input_tokens - at_start.input_tokens),
-            output_tokens=max(0, usage.output_tokens - at_start.output_tokens),
-            total_tokens=max(0, usage.total_tokens - at_start.total_tokens),
+            input_tokens=max(0, at_end.input_tokens - at_start.input_tokens),
+            output_tokens=max(0, at_end.output_tokens - at_start.output_tokens),
+            total_tokens=max(0, at_end.total_tokens - at_start.total_tokens),
             cached_read_tokens=cached or None,
         )
 
