@@ -24,7 +24,7 @@ _VIBE_HOME = r"C:\Users\me\.vibe"
 def _agent_whose_host_fails(error: ProtocolError) -> VibeAcpAgent:
     agent = _create_acp_agent()
     host = MagicMock(spec=AppServerHost)
-    host.list_sessions = AsyncMock(side_effect=AppServerResponseError(error))
+    host.list_sessions_page = AsyncMock(side_effect=AppServerResponseError(error))
     host.read_config_schema = AsyncMock(side_effect=AppServerResponseError(error))
     host.close = AsyncMock()
     cast(Any, agent)._passive_host = host

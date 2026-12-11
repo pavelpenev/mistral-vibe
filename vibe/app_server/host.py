@@ -148,17 +148,22 @@ class AppServerHost:
         self._transferred = True
         return session
 
-    async def list_sessions(self, cwd: str | None = None) -> list[PublicSession]:
+    async def list_sessions_page(
+        self, *, cwd: str | None = None, cursor: str | None = None
+    ) -> SessionListResponse:
         self._require_host()
-        cursor: str | None = None
+        return validate_wire(
+            SessionListResponse,
+            await self._client.request(
+                "session/list", SessionListParams(cwd=cwd, cursor=cursor)
+            ),
+        )
+
+    async def list_sessions(self, cwd: str | None = None) -> list[PublicSession]:
         sessions: list[PublicSession] = []
+        cursor: str | None = None
         while True:
-            response = validate_wire(
-                SessionListResponse,
-                await self._client.request(
-                    "session/list", SessionListParams(cwd=cwd, cursor=cursor)
-                ),
-            )
+            response = await self.list_sessions_page(cwd=cwd, cursor=cursor)
             sessions.extend(response.items)
             if response.next_cursor is None:
                 break

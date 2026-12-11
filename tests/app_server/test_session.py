@@ -12,7 +12,11 @@ import pytest
 
 from vibe.app_server.client import AppServerClient, AppServerConnectionClosed
 from vibe.app_server.connector_catalog import ConnectorRuntimeAuthorization
-from vibe.app_server.events import ConnectorAuthorizationRequiredEvent, TurnCompleted
+from vibe.app_server.events import (
+    ConnectorAuthorizationRequiredEvent,
+    TurnCompleted,
+    TurnQueueUpdated,
+)
 from vibe.app_server.models import (
     PublicQueuedTurn,
     PublicTurn,
@@ -33,7 +37,7 @@ from vibe.app_server.protocol import (
     validate_callback_acknowledgement,
 )
 from vibe.app_server.server import AppServer
-from vibe.app_server.session import AppServerSession, _PublishedEvent
+from vibe.app_server.session import AppServerSession, _ForegroundEvents, _PublishedEvent
 from vibe.app_server.transport import memory_transport_pair
 
 
@@ -287,6 +291,8 @@ async def test_closing_the_act_stream_early_interrupts_the_turn(
     stream = cast(Any, session.act("hello"))
 
     await anext(stream)
+    # A successor may become active while the foreground stream is closing.
+    session._active_public_turn_id = Mock(return_value="promoted-turn")
     await stream.aclose()
 
     assert [
@@ -310,7 +316,7 @@ async def test_cancelling_during_turn_start_interrupts_the_turn(
         }
     })
     monkeypatch.setattr(session, "_ensure_attached", AsyncMock(return_value=client))
-    del session._active_public_turn_id
+    session._active_public_turn_id = Mock(return_value=None)
 
     async def consume() -> None:
         async with aclosing(session.act("hello")) as stream:
@@ -321,6 +327,8 @@ async def test_cancelling_during_turn_start_interrupts_the_turn(
     await client.turn_start_sent.wait()
     task.cancel()
     await asyncio.sleep(0)
+    # Cancellation must still target the turn returned by the delayed start.
+    session._active_public_turn_id = Mock(return_value="promoted-turn")
     client.release_turn_start.set()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -346,6 +354,46 @@ async def test_cancelled_client_request_is_removed_from_pending_requests() -> No
 
     assert client._pending == {}
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_unstarted_ordered_events_generator_does_not_enable_ordering() -> None:
+    session = _act_prologue_session()
+    stream = session.events(ordered_ready=asyncio.Event())
+
+    await stream.aclose()
+
+    assert not session._ordered_event_routing
+
+
+@pytest.mark.asyncio
+async def test_closing_ordered_events_fails_a_pending_foreground_frame() -> None:
+    session = _act_prologue_session()
+    session._ensure_attached = AsyncMock()
+    session._unsolicited_events = asyncio.Queue()
+    session._ordered_event_routing = True
+    session._closing = False
+    owner = _ForegroundEvents()
+    session._foreground_owner = owner
+    stream = session.events(ordered_ready=asyncio.Event())
+    consumer = asyncio.create_task(anext(stream))
+    try:
+        await asyncio.sleep(0)
+        await session._publish_event(TurnQueueUpdated(PublicTurnQueue()))
+        async with asyncio.timeout(1):
+            while owner.inbox.empty():
+                await asyncio.sleep(0)
+
+        error = AppServerConnectionClosed("connection lost")
+        session._close_event_streams(error)
+        with pytest.raises(AppServerConnectionClosed, match="connection lost"):
+            await asyncio.wait_for(consumer, 1)
+    finally:
+        if not consumer.done():
+            consumer.cancel()
+            with suppress(asyncio.CancelledError):
+                await consumer
+        await stream.aclose()
 
 
 @pytest.mark.asyncio
@@ -485,6 +533,7 @@ async def test_a_refused_turn_start_hands_a_blocked_publish_to_the_other_turn() 
     """
     session = object.__new__(AppServerSession)
     session._starting_turn = True
+    session._ordered_event_routing = False
     session._consumed_turn_id = None
     session._event_generation = 0
     session._events = asyncio.Queue(maxsize=1)
@@ -509,6 +558,7 @@ def _interrupt_session() -> AppServerSession:
     session = object.__new__(AppServerSession)
     session._state = cast(Any, SimpleNamespace(session_id="session-1"))
     session._active_public_turn_id = Mock(return_value="turn-1")
+    session._consumed_turn_id = None
     return cast(AppServerSession, session)
 
 
@@ -572,6 +622,7 @@ def _act_prologue_session() -> AppServerSession:
     session._turn_started = asyncio.Event()
     session._turn_started.set()
     session._consumed_turn_id = None
+    session._ordered_event_routing = False
     session._events = asyncio.Queue()
     session._event_generation = 0
     session.resources = cast(

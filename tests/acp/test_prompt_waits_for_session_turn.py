@@ -495,10 +495,11 @@ async def test_a_cancel_sent_while_the_prompt_is_prepared_cancels_it(
     monkeypatch: pytest.MonkeyPatch,
     sentry_events: list[dict[str, Any]],
 ) -> None:
-    model.release.set()
     session_id = await _new_session(peer, tmp_path)
+    await _start_loop_turn(sessions, model)
     preparing = asyncio.Event()
     cancelled = asyncio.Event()
+    prepare_calls = 0
     cancel_prompt = AcpSession.cancel_prompt
 
     async def cancel_and_signal(self: AcpSession) -> None:
@@ -510,6 +511,8 @@ async def test_a_cancel_sent_while_the_prompt_is_prepared_cancels_it(
     prepare_prompt = workspace.prepare_prompt
 
     async def prepare_after_cancel(*args: Any, **kwargs: Any) -> Any:
+        nonlocal prepare_calls
+        prepare_calls += 1
         preparing.set()
         await cancelled.wait()
         return await prepare_prompt(*args, **kwargs)
@@ -518,11 +521,15 @@ async def test_a_cancel_sent_while_the_prompt_is_prepared_cancels_it(
     prompt = await peer.prompt(session_id)
     await asyncio.wait_for(preparing.wait(), timeout=10)
 
+    second = await asyncio.wait_for(await peer.prompt(session_id), timeout=10)
+    assert second["error"]["code"] == TURN_ALREADY_RUNNING
+    assert prepare_calls == 1
+
     await peer.notify("session/cancel", {"sessionId": session_id})
     response = await asyncio.wait_for(prompt, timeout=10)
 
     assert response["result"]["stopReason"] == "cancelled"
-    assert not sessions.current.state.turns
+    assert sessions.current.turn_active
     assert sentry_events == []
 
 
