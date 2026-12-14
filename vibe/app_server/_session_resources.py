@@ -6,9 +6,12 @@ from contextlib import suppress
 from typing import Literal
 from uuid import uuid4
 
+from pydantic import ConfigDict, TypeAdapter
+
 from vibe.app_server._loop_schedule import ScheduledLoopSchedule
 from vibe.app_server._model import validate_wire
 from vibe.app_server._streaming import BoundedEventQueue, stream_until_complete
+from vibe.app_server.client import AppServerClient
 from vibe.app_server.client_state import ClientSessionState
 from vibe.app_server.connection import AppServerResourceConnection
 from vibe.app_server.events import (
@@ -20,6 +23,7 @@ from vibe.app_server.events import (
 from vibe.app_server.models import (
     ContentBlock,
     PreparedPrompt,
+    PublicBackgroundProcess,
     PublicGoal,
     PublicHistoryEntry,
     PublicSession,
@@ -29,6 +33,10 @@ from vibe.app_server.models import (
     WorkspaceTrustDecision,
 )
 from vibe.app_server.protocol import (
+    BackgroundProcessOutputParams,
+    BackgroundProcessOutputResponse,
+    BackgroundProcessStopParams,
+    BackgroundProcessStopResponse,
     EmptyResponse,
     GoalClearParams,
     GoalClearResponse,
@@ -60,6 +68,8 @@ from vibe.app_server.protocol import (
     ReviewTurnDiffResponse,
     SessionCompactParams,
     SessionCompactResponse,
+    SessionContextReadParams,
+    SessionContextReadResponse,
     SessionDeleteParams,
     SessionForkParams,
     SessionForkResponse,
@@ -95,7 +105,33 @@ from vibe.app_server.protocol import (
 )
 from vibe.app_server.review import ReviewOwner, ReviewTarget
 
+_BACKGROUND_OUTPUT_RESPONSE = TypeAdapter(
+    BackgroundProcessOutputResponse, config=ConfigDict(defer_build=True)
+)
+
 type ShellTimelineEvent = HistoryEntryAdded | HistoryEntryUpdated
+
+
+async def read_session_state(
+    client: AppServerClient, session_id: str, *, history_limit: int | None = None
+) -> PublicSessionState:
+    """Read session state with optional bounded history and no turns."""
+    response = validate_wire(
+        SessionReadResponse,
+        await client.request(
+            "session/read",
+            SessionReadParams(
+                session_id=session_id,
+                history=(
+                    PageRequest(limit=history_limit)
+                    if history_limit is not None
+                    else None
+                ),
+                turns=None,
+            ),
+        ),
+    )
+    return response.state
 
 
 class ShellResource:
@@ -166,12 +202,61 @@ class ShellResource:
         return True
 
 
+class BackgroundProcessResource:
+    def __init__(
+        self, connection: AppServerResourceConnection, state: ClientSessionState
+    ) -> None:
+        self._connection = connection
+        self._state = state
+
+    async def list(self) -> list[PublicBackgroundProcess]:
+        client = await self._connection.connect()
+        return (
+            await read_session_state(client, self._state.session_id)
+        ).background_processes
+
+    async def read_output(
+        self,
+        process_id: str,
+        *,
+        from_end: bool,
+        cursor: int,
+        wait_ms: int,
+        max_bytes: int,
+    ) -> BackgroundProcessOutputResponse:
+        client = await self._connection.connect()
+        params = BackgroundProcessOutputParams(
+            session_id=self._state.session_id,
+            process_id=process_id,
+            from_end=from_end,
+            cursor=cursor,
+            wait_ms=wait_ms,
+            max_bytes=max_bytes,
+        )
+        return _BACKGROUND_OUTPUT_RESPONSE.validate_python(
+            await client.request("session/backgroundProcess/output", params),
+            by_alias=True,
+            by_name=False,
+        )
+
+    async def stop(self, process_id: str) -> BackgroundProcessStopResponse:
+        client = await self._connection.connect()
+        params = BackgroundProcessStopParams(
+            session_id=self._state.session_id, process_id=process_id
+        )
+        return validate_wire(
+            BackgroundProcessStopResponse,
+            await client.request("session/backgroundProcess/stop", params),
+        )
+
+
 class SessionResource:
     def __init__(
         self, connection: AppServerResourceConnection, state: ClientSessionState
     ) -> None:
         self._connection = connection
         self._state = state
+        self.background_processes = BackgroundProcessResource(connection, state)
 
     @property
     def id(self) -> str:
@@ -246,6 +331,16 @@ class SessionResource:
         )
         self._state.session_log = response.log
         return response.log
+
+    async def read_context(self) -> SessionContextReadResponse:
+        client = await self._connection.connect()
+        return validate_wire(
+            SessionContextReadResponse,
+            await client.request(
+                "session/context/read",
+                SessionContextReadParams(session_id=self._state.session_id),
+            ),
+        )
 
     async def resume(
         self, session_id: str, *, on_adopt: Callable[[], None] | None = None

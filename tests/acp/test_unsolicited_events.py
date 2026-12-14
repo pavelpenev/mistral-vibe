@@ -144,7 +144,7 @@ async def test_events_after_one_that_fails_to_forward_still_reach_the_editor(
 ) -> None:
     agent, session, client = _agent(_answer("a", "first"), _answer("b", "second"))
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     assert _forwarded_texts(client) == ["second"]
     assert _boundaries(sentry_events) == ["acp_unsolicited_event"]
@@ -156,7 +156,7 @@ async def test_an_event_stream_that_breaks_is_reported(
 ) -> None:
     agent, session, _client = _agent(end_with=RuntimeError("stream broke"))
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     assert _boundaries(sentry_events) == ["acp_unsolicited_events"]
 
@@ -173,7 +173,7 @@ async def test_an_event_stream_failing_on_a_read_only_disk_is_reported(
     )
     agent, session, _client = _agent(end_with=error)
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     assert _boundaries(sentry_events) == ["acp_unsolicited_events"]
     assert sentry_events[0]["fingerprint"] == [
@@ -217,7 +217,7 @@ async def test_an_expected_forwarding_failure_is_not_reported(
         _answer("a", "first"), _answer("b", "second"), update_error=error
     )
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     assert _forwarded_texts(client) == ["second"]
     assert sentry_events == []
@@ -230,7 +230,7 @@ async def test_an_expected_event_stream_failure_is_not_reported(
 ) -> None:
     agent, session, _client = _agent(end_with=error)
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     assert sentry_events == []
 
@@ -242,7 +242,7 @@ async def test_an_approval_the_editor_fails_to_answer_is_denied(
     callback = _approval()
     agent, session, _client = _agent(CallbackRequested(callback))
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     cast(AsyncMock, session.app_server.deny_callback).assert_awaited_once_with(callback)
     assert sentry_events == []
@@ -257,7 +257,7 @@ async def test_an_approval_open_when_the_editor_disconnects_is_not_denied(
         permission_error=ConnectionError("Connection closed"),
     )
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     cast(AsyncMock, session.app_server.deny_callback).assert_not_awaited()
     assert sentry_events == []
@@ -277,7 +277,7 @@ async def test_events_after_an_approval_that_cannot_be_denied_still_reach_the_ed
         AsyncMock, session.app_server.deny_callback
     ).side_effect = AppServerConnectionClosed("App server client closed")
 
-    await agent._forward_unsolicited_events(session)
+    await agent._forward_unsolicited_events(session, session.app_server.events())
 
     assert _forwarded_texts(client) == ["second"]
     assert sentry_events == []
