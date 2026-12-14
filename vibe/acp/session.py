@@ -42,6 +42,7 @@ class AcpSession:
         self._cancels_before_prompt = 0
         self._session_changed = asyncio.Event()
         self._unsolicited_events_ended = False
+        self._waiting_for_other_turn = False
 
     @property
     def cancel_count(self) -> int:
@@ -71,35 +72,39 @@ class AcpSession:
     async def wait_for_other_turn(self, *, backoff: float = 0.0) -> bool:
         # Waits out turns no ACP prompt started, and at least `backoff` seconds,
         # until session/cancel; True when such a turn ran meanwhile.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + backoff
-        give_up_at: float | None = None
-        other_turn_ran = False
-        while not self.prompt_cancelled:
-            turn_active = self.app_server.turn_active
-            other_turn_ran = other_turn_ran or turn_active
-            events_ended = self._unsolicited_events_ended
-            # The other turn's last updates and usage land before this prompt starts.
-            active = turn_active or (
-                not events_ended and self.app_server.unsolicited_events_pending
-            )
-            remaining = deadline - loop.time()
-            if not active and remaining <= 0:
-                break
-            timeout = _TURN_RECHECK_SECONDS if active else remaining
-            if events_ended:
-                # No event reports the turn's end anymore: poll it for a while only.
-                if give_up_at is None:
-                    give_up_at = loop.time() + _ENDED_EVENTS_TURN_WAIT_SECONDS
-                if loop.time() >= give_up_at:
+        self._waiting_for_other_turn = True
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + backoff
+            give_up_at: float | None = None
+            other_turn_ran = False
+            while not self.prompt_cancelled:
+                turn_active = self.app_server.turn_active
+                other_turn_ran = other_turn_ran or turn_active
+                events_ended = self._unsolicited_events_ended
+                # The other turn's last updates and usage land before this prompt starts.
+                active = turn_active or (
+                    not events_ended and self.app_server.unsolicited_events_pending
+                )
+                remaining = deadline - loop.time()
+                if not active and remaining <= 0:
                     break
-                timeout = min(timeout, give_up_at - loop.time())
-            self._session_changed.clear()
-            with suppress(TimeoutError):
-                # Recheck: a turn can end without an unsolicited event waking this wait.
-                async with asyncio.timeout(timeout):
-                    await self._session_changed.wait()
-        return other_turn_ran
+                timeout = _TURN_RECHECK_SECONDS if active else remaining
+                if events_ended:
+                    # No event reports the turn's end anymore: poll it for a while only.
+                    if give_up_at is None:
+                        give_up_at = loop.time() + _ENDED_EVENTS_TURN_WAIT_SECONDS
+                    if loop.time() >= give_up_at:
+                        break
+                    timeout = min(timeout, give_up_at - loop.time())
+                self._session_changed.clear()
+                with suppress(TimeoutError):
+                    # Recheck: a turn can end without an unsolicited event waking this wait.
+                    async with asyncio.timeout(timeout):
+                        await self._session_changed.wait()
+            return other_turn_ran
+        finally:
+            self._waiting_for_other_turn = False
 
     def spawn(self, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task[None] | None:
         if not self._accepting_tasks:
@@ -116,7 +121,10 @@ class AcpSession:
         if not self.app_server.turn_active:
             return
         try:
-            await self.app_server.interrupt()
+            if self._prompt_in_flight and not self._waiting_for_other_turn:
+                await self.app_server.interrupt(foreground_only=True)
+            else:
+                await self.app_server.interrupt()
         except AppServerConnectionClosed:
             logger.debug("Cancel ignored: the session's connection is closed")
         except AppServerResponseError as exc:

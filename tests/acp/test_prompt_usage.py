@@ -11,8 +11,9 @@ import pytest
 from tests.stubs.fake_client import FakeClient
 from vibe.acp.agent import VibeAcpAgent
 from vibe.acp.session import AcpSession
-from vibe.app_server.events import AppServerEvent
+from vibe.app_server.events import AppServerEvent, StatsUpdated
 from vibe.app_server.models import AgentStatsSnapshot
+from vibe.app_server.protocol import StatsUpdatedParams
 from vibe.app_server.session import AppServerSession
 
 
@@ -32,13 +33,25 @@ def _agent_with_session(
     app_server.unsolicited_events_pending = False
     app_server.resources = MagicMock()
     app_server.resources.runtime.stats = before
+    app_server.resources.runtime.context_window = 32768
     app_server.resources.feedback.should_show = AsyncMock(return_value=False)
     app_server.state.turns = []
 
     async def act(*_args: Any, **_kwargs: Any) -> AsyncIterator[AppServerEvent]:
-        app_server.resources.runtime.stats = after
-        return
-        yield
+        yield StatsUpdated(
+            StatsUpdatedParams(
+                event_id=1,
+                session_id="session",
+                emitted_at=1,
+                stats=after,
+                context_window=32768,
+            )
+        )
+        # A queued successor may finish during the session-wide refresh after
+        # the foreground completion. The prompt must retain its own snapshot.
+        app_server.resources.runtime.stats = _stats(
+            prompt=5000, completion=900, cached=1200
+        )
 
     app_server.act = act
     session = AcpSession(
@@ -62,7 +75,6 @@ async def test_prompt_response_reports_this_turns_usage_not_session_totals() -> 
         before=_stats(prompt=1000, completion=200, cached=400),
         after=_stats(prompt=1300, completion=250, cached=500),
     )
-
     response = await agent.prompt(
         session.id, [TextContentBlock(type="text", text="hello")]
     )
