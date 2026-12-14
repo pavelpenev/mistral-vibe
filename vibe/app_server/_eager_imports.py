@@ -79,6 +79,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "mistralai_vibe_local_harness.session_api.session_values",
     "mistralai_vibe_local_harness.session_protocol",
     "mistralai_vibe_local_harness.vibe",
+    "mistralai_vibe_local_harness.vibe._connector_naming",
     "mistralai_vibe_local_harness.vibe._history",
     "mistralai_vibe_local_harness.vibe._mcp_apps",
     "mistralai_vibe_local_harness.vibe._mcp_models",

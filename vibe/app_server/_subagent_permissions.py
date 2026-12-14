@@ -27,6 +27,7 @@ from mistralai_vibe_local_harness.vibe._permissions import (
 )
 from vibe.app_server._unified_permissions import (
     _SCOPED_CLIENT_PREFLIGHT_CACHE,
+    RUST_BUILTIN_TOOL_SOURCES,
     PermissionConfig,
     UnifiedPermissionResolver,
 )
@@ -164,11 +165,24 @@ class SubagentPermissions:
 
 
 def within_ceiling(
-    agent_type: str, ceiling: Mapping[Any, str], resolver: PermissionResolver
+    agent_type: str,
+    ceiling: Mapping[Any, str],
+    resolver: PermissionResolver,
+    *,
+    provided_ceiling: Mapping[str, str] | None = None,
 ) -> PermissionResolver:
     """``resolver``, refusing first a builtin the profile's tool ceiling denies:
     one its ``enabled_tools`` or ``disabled_tools`` leave out, or one it sets
     to ``never``.
+
+    ``provided_ceiling`` is an inheriting profile's ceiling over the provided
+    ``group.tool`` routes: one it denies, or does not name at all, is refused
+    here too, whatever the session allows — the harness keeps such a route off
+    the child's advertised tools, and this keeps it off the child's calls. A
+    builtin route name is judged by ``ceiling`` alone. ``None`` — a
+    non-inheriting profile's — leaves provided routes to the resolver alone:
+    such a child is never offered the session's tools, so there is nothing
+    here to narrow.
 
     A local child's tool modes are narrowed to the ceiling. A target
     subagent's calls reach the app server's approval gate instead, which asks
@@ -177,6 +191,15 @@ def within_ceiling(
 
     async def resolve(builtin: str, arguments: Mapping[str, Any]) -> PermissionOutcome:
         if ceiling.get(builtin) == "deny":
+            return PermissionOutcome(
+                decision="deny",
+                reason=f"Tool '{builtin}' is not available to agent '{agent_type}'",
+            )
+        if (
+            provided_ceiling is not None
+            and builtin not in RUST_BUILTIN_TOOL_SOURCES
+            and provided_ceiling.get(builtin, "deny") == "deny"
+        ):
             return PermissionOutcome(
                 decision="deny",
                 reason=f"Tool '{builtin}' is not available to agent '{agent_type}'",

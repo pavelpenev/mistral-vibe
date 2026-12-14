@@ -15977,6 +15977,105 @@ def test_agent_ceiling_ask_permission_stays_ask_under_bypass_parent() -> None:
     assert ceiling["file_system.read_file"] == "ask"
 
 
+def test_provided_tool_ceiling_denies_root_only_routes_whatever_the_profile_declares() -> (
+    None
+):
+    # A root-only route is denied even when the session allows it and the
+    # profile grants nothing away: a subagent must not end its root's goal.
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import rust_agent_provided_tool_ceiling
+
+    ceiling = rust_agent_provided_tool_ceiling(
+        {"vibe.get_goal": ToolPermission.ALWAYS, "vibe.todo": ToolPermission.ALWAYS},
+        frozenset({"vibe.get_goal"}),
+        {"tools": {"vibe.get_goal": {"permission": "ask"}}},
+    )
+
+    assert ceiling["vibe.get_goal"] == "deny"
+    assert ceiling["vibe.todo"] == "allow"
+
+
+def test_provided_tool_ceiling_narrows_routes_with_the_profile_globs() -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import rust_agent_provided_tool_ceiling
+
+    routes = {
+        "vibe.todo": ToolPermission.ASK,
+        "vibe.web_fetch": ToolPermission.ASK,
+        "mcp_jira.create_issue": ToolPermission.ASK,
+    }
+    ceiling = rust_agent_provided_tool_ceiling(
+        routes,
+        frozenset(),
+        {"enabled_tools": ["vibe.todo", "mcp_*"], "disabled_tools": ["vibe.web_*"]},
+    )
+
+    assert ceiling["vibe.todo"] == "ask"
+    # Left out by the enabled glob, and disabled outright: denied either way.
+    assert ceiling["vibe.web_fetch"] == "deny"
+    assert ceiling["mcp_jira.create_issue"] == "ask"
+
+
+def test_provided_tool_ceiling_maps_declared_ask_and_never_only() -> None:
+    # ``tools.<route>.permission`` narrows; it never grants. ``never`` denies,
+    # ``ask`` asks, and a wider value falls back to the session's permission.
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import rust_agent_provided_tool_ceiling
+
+    routes = {
+        "vibe.todo": ToolPermission.ALWAYS,
+        "vibe.web_fetch": ToolPermission.ALWAYS,
+        "vibe.cron": ToolPermission.ASK,
+    }
+    ceiling = rust_agent_provided_tool_ceiling(
+        routes,
+        frozenset(),
+        {
+            "tools": {
+                "vibe.todo": {"permission": "never"},
+                "vibe.web_fetch": {"permission": "ask"},
+                "vibe.cron": {"permission": "always"},
+            }
+        },
+    )
+
+    assert ceiling["vibe.todo"] == "deny"
+    assert ceiling["vibe.web_fetch"] == "ask"
+    # Declared "always" is not a narrowing, so the session's "ask" stands.
+    assert ceiling["vibe.cron"] == "ask"
+
+
+def test_provided_tool_ceiling_passes_a_session_allow_through() -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import rust_agent_provided_tool_ceiling
+
+    ceiling = rust_agent_provided_tool_ceiling(
+        {"vibe.enter_worktree": ToolPermission.ALWAYS, "kb.lookup": ToolPermission.ASK},
+        frozenset(),
+        {},
+    )
+
+    assert ceiling["vibe.enter_worktree"] == "allow"
+    assert ceiling["kb.lookup"] == "ask"
+
+
+def test_provided_tool_ceiling_enumerates_every_session_route() -> None:
+    # Full enumeration: a route the globs leave unmentioned is still present in
+    # the ceiling, as "deny" — absent from the ceiling would mean deny anyway,
+    # but an explicit entry is what the digest and the binding record.
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import rust_agent_provided_tool_ceiling
+
+    routes = {"vibe.todo": ToolPermission.ASK, "search.grep": ToolPermission.ALWAYS}
+    ceiling = rust_agent_provided_tool_ceiling(
+        routes, frozenset(), {"enabled_tools": ["vibe.*"]}
+    )
+
+    assert set(ceiling) == {"vibe.todo", "search.grep"}
+    assert ceiling["vibe.todo"] == "ask"
+    assert ceiling["search.grep"] == "deny"
+
+
 @pytest.mark.parametrize(
     ("system_prompt_id", "expected_phrases"),
     [

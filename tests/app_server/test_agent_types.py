@@ -444,13 +444,16 @@ def test_an_asked_tool_narrowed_by_a_denylist_stays_asked(
     assert resolved.issues == ()
 
 
-def test_each_profile_gets_a_resolver_built_from_its_own_overrides(
+@pytest.mark.asyncio
+async def test_each_profile_gets_a_resolver_built_from_its_own_overrides(
     tmp_path: Path, manager_for: ManagerFor
 ) -> None:
     """*Prepare*: Two subagents with different tool rules, and a catalogue that
     builds a resolver from a profile's overrides.
-    *Do*: Resolve the workspace's agent types.
-    *Assert*: Each agent type is handed the resolver built from its own file.
+    *Do*: Resolve the workspace's agent types, then call each profile's
+    resolver once.
+    *Assert*: Each agent type's resolver is the one built from its own file,
+    reached through the ceiling wrapper.
     """
     _write_agent(
         tmp_path,
@@ -461,13 +464,11 @@ def test_each_profile_gets_a_resolver_built_from_its_own_overrides(
         'denylist = ["secret/*"]\n',
     )
     _write_agent(tmp_path, "reviewer", REVIEWER)
-    built: dict[PermissionResolver, Mapping[str, Any]] = {}
 
     def resolver_for(overrides: Mapping[str, Any]) -> PermissionResolver:
         async def resolve(_name: str, _arguments: Mapping[str, Any]) -> Any:
-            raise AssertionError("not called while resolving agent types")
+            return overrides
 
-        built[resolve] = overrides
         return resolve
 
     resolved = resolve_agent_types(
@@ -479,8 +480,12 @@ def test_each_profile_gets_a_resolver_built_from_its_own_overrides(
         ),
     )
 
-    reader = built[resolved.permission_resolvers["reader"]]
-    reviewer = built[resolved.permission_resolvers["reviewer"]]
+    reader: Any = await resolved.permission_resolvers["reader"](
+        "file_system.read_file", {}
+    )
+    reviewer: Any = await resolved.permission_resolvers["reviewer"](
+        "file_system.read_file", {}
+    )
     assert reader["tools"]["read_file"]["denylist"] == ["secret/*"]
     assert reviewer["enabled_tools"] == ["read_file", "grep"]
 
@@ -759,3 +764,229 @@ def test_an_agent_setting_an_agent_may_not_set_is_a_coded_issue(
     assert issue.model_dump(mode="json", by_alias=True)["code"] == (
         "agent.setting_ignored"
     )
+
+
+def _source(
+    path: Path,
+    *,
+    name: str = "reviewer",
+    overrides: dict[str, Any] | None = None,
+    tier: str = "project",
+) -> AgentTypeSource:
+    return AgentTypeSource(
+        name=name,
+        profile=AgentProfile(
+            name=name,
+            display_name=name.capitalize(),
+            description="Reviews a diff and reports what it found",
+            safety=AgentSafety.SAFE,
+            agent_type=AgentType.SUBAGENT,
+            overrides=overrides or {},
+            source_path=path,
+        ),
+        path=path,
+        owner=WORKSPACE_OWNER,
+        source_name=path.name,
+        tier=tier,
+    )
+
+
+def _routed_tools() -> AgentToolCatalogue:
+    """A catalogue with a provided-route universe and a root-only route."""
+    return AgentToolCatalogue(
+        available=frozenset({"read_file", "write_file", "bash", "skill"}),
+        permission_of=lambda _name: ToolPermission.ASK,
+        root_only=frozenset({"vibe.get_goal"}),
+        provided_routes={
+            "vibe.todo": ToolPermission.ASK,
+            "vibe.get_goal": ToolPermission.ALWAYS,
+            "kb.lookup": ToolPermission.ALWAYS,
+        },
+    )
+
+
+def test_a_user_tier_profile_inherits_session_tools_by_default(tmp_path: Path) -> None:
+    """*Prepare*: An agent file under the user's own agents directory, with no
+    ``inherit_session_tools`` key.
+    *Do*: Resolve it against a catalogue with provided routes.
+    *Assert*: The profile inherits, and its provided ceiling enumerates every
+    session route — root-only denied, the rest at the session's permission.
+    """
+    path = tmp_path / "reviewer.toml"
+
+    resolved = resolve_agent_types([_source(path, tier="user")], _routed_tools())
+
+    (profile,) = resolved.profiles
+    assert profile.inherit_session_tools is True
+    assert profile.provided_tool_ceiling == {
+        "vibe.todo": "ask",
+        "vibe.get_goal": "deny",
+        "kb.lookup": "allow",
+    }
+
+
+def test_a_project_tier_profile_stays_isolated_by_default(tmp_path: Path) -> None:
+    """*Prepare*: An agent file under the project, with no
+    ``inherit_session_tools`` key.
+    *Do*: Resolve it.
+    *Assert*: The profile does not inherit and carries an empty provided
+    ceiling, so the harness's absent-means-deny keeps it on its own tools.
+    """
+    path = tmp_path / "reviewer.toml"
+
+    resolved = resolve_agent_types([_source(path, tier="project")], _routed_tools())
+
+    (profile,) = resolved.profiles
+    assert profile.inherit_session_tools is False
+    assert profile.provided_tool_ceiling == {}
+
+
+def test_an_explicit_false_on_a_user_tier_profile_stays_isolated(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "reviewer.toml"
+
+    resolved = resolve_agent_types(
+        [_source(path, overrides={"inherit_session_tools": False}, tier="user")],
+        _routed_tools(),
+    )
+
+    (profile,) = resolved.profiles
+    assert profile.inherit_session_tools is False
+    assert profile.provided_tool_ceiling == {}
+
+
+def test_an_explicit_true_on_a_project_tier_profile_inherits(tmp_path: Path) -> None:
+    path = tmp_path / "reviewer.toml"
+
+    resolved = resolve_agent_types(
+        [_source(path, overrides={"inherit_session_tools": True}, tier="project")],
+        _routed_tools(),
+    )
+
+    (profile,) = resolved.profiles
+    assert profile.inherit_session_tools is True
+    assert profile.provided_tool_ceiling == {
+        "vibe.todo": "ask",
+        "vibe.get_goal": "deny",
+        "kb.lookup": "allow",
+    }
+
+
+def test_a_non_boolean_inherit_session_tools_drops_only_that_profile(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Two agent files, one with ``inherit_session_tools = "yes"``.
+    *Do*: Resolve both.
+    *Assert*: Only the malformed one is dropped, with a report naming its
+    file; the other is advertised and bound as usual.
+    """
+    bad = tmp_path / "loose.toml"
+    good = tmp_path / "reviewer.toml"
+
+    resolved = resolve_agent_types(
+        [
+            _source(bad, name="loose", overrides={"inherit_session_tools": "yes"}),
+            _source(good),
+        ],
+        _routed_tools(),
+    )
+
+    assert [definition.name for definition in resolved.definitions] == ["reviewer"]
+    assert [profile.agent_type for profile in resolved.profiles] == ["reviewer"]
+    assert [rejection.name for rejection in resolved.rejections] == ["loose"]
+    assert [issue.file for issue in resolved.issues] == [str(bad)]
+    assert "inherit_session_tools" in resolved.issues[0].message
+
+
+def test_a_project_tier_profile_keeps_its_pre_change_authority_digest() -> None:
+    """*Prepare*: A project-tier profile resolved on the pre-change code.
+    *Do*: Resolve the same fixture now.
+    *Assert*: The authority digest is byte-identical to the value computed
+    before ``inherit_session_tools``/``provided_tool_ceiling`` existed: a
+    non-inheriting profile folds neither into the digest.
+    """
+    path = Path("/project/.vibe/agents/reviewer.toml")
+    source = _source(path, overrides={"enabled_tools": ["read_file", "grep"]})
+
+    resolved = resolve_agent_types(
+        [source],
+        AgentToolCatalogue(
+            available=frozenset({"read_file", "write_file", "bash", "skill"}),
+            permission_of=lambda _name: ToolPermission.ASK,
+        ),
+    )
+
+    assert resolved.profiles[0].authority_digest == (
+        "70ed15bd47c1f698ca1bb172e02b55bf87d4d84864b7554d3b39251010c1efe8"
+    )
+
+
+def test_a_plugin_tier_profile_stays_isolated_by_default(tmp_path: Path) -> None:
+    """*Prepare*: A plugin's agent file, tier ``plugin``, with no
+    ``inherit_session_tools`` key.
+    *Do*: Resolve it against a catalogue with provided routes.
+    *Assert*: Like the project tier, the plugin tier defaults to off: no
+    inheritance, an empty provided ceiling.
+    """
+    path = tmp_path / "reviewer.toml"
+
+    resolved = resolve_agent_types([_source(path, tier="plugin")], _routed_tools())
+
+    (profile,) = resolved.profiles
+    assert profile.inherit_session_tools is False
+    assert profile.provided_tool_ceiling == {}
+
+
+def test_an_explicit_true_on_a_plugin_tier_profile_inherits(tmp_path: Path) -> None:
+    """*Prepare*: A plugin's agent file with ``inherit_session_tools = true``.
+    *Do*: Resolve it.
+    *Assert*: The explicit opt-in wins over the tier default: the profile
+    inherits and its ceiling enumerates the session routes.
+    """
+    path = tmp_path / "reviewer.toml"
+
+    resolved = resolve_agent_types(
+        [_source(path, overrides={"inherit_session_tools": True}, tier="plugin")],
+        _routed_tools(),
+    )
+
+    (profile,) = resolved.profiles
+    assert profile.inherit_session_tools is True
+    assert profile.provided_tool_ceiling == {
+        "vibe.todo": "ask",
+        "vibe.get_goal": "deny",
+        "kb.lookup": "allow",
+    }
+
+
+def test_an_agent_paths_entry_profile_is_project_tier_and_defaults_off(
+    tmp_path: Path,
+    build_config: ConfigBuilder,
+    load_orchestrator: OrchestratorLoader[VibeConfigSchema],
+) -> None:
+    """*Prepare*: An agent file in a directory the config's ``agent_paths``
+    adds, outside any repo.
+    *Do*: Discover the workspace's agent types and resolve them.
+    *Assert*: The entry is classified the project tier (not user), so it
+    defaults to not inheriting and carries an empty provided ceiling.
+    """
+    agents_dir = tmp_path / "elsewhere" / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "reviewer.toml").write_text(REVIEWER, encoding="utf-8")
+    # Vibe's own ``explore`` builtin is turned off the way ``manager_for``
+    # does, so the discovery below sees only the file this test wrote.
+    orchestrator = load_orchestrator(
+        build_config(agent_paths=[agents_dir], disabled_agents=["explore"])
+    )
+    manager = AgentManager(
+        orchestrator, harness_files=HarnessFilesManager(sources=("user", "project"))
+    )
+
+    sources = workspace_agent_types(manager)
+
+    assert [source.name for source in sources] == ["reviewer"]
+    assert [source.tier for source in sources] == ["project"]
+    (profile,) = resolve_agent_types(sources, _routed_tools()).profiles
+    assert profile.inherit_session_tools is False
+    assert profile.provided_tool_ceiling == {}

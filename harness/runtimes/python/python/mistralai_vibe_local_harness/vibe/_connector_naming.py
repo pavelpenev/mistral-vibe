@@ -189,36 +189,53 @@ def _source_status(  # noqa: PLR0911 - one return per source status
 def _group_names(
     connectors: list[ResolvedConnector], claimed: set[str]
 ) -> dict[str, str]:
+    return resolve_connector_group_names(
+        [(connector.raw_id, connector.alias) for connector in connectors], claimed
+    )
+
+
+def resolve_connector_group_names(
+    connectors: list[tuple[str, str]], claimed: set[str]
+) -> dict[str, str]:
+    """``_group_names`` over plain ``(raw_id, alias)`` pairs, keyed by raw id:
+    the group name each connector's routes land under, collision-digest
+    suffixed exactly as the Runtime names them. The app server enumerates
+    routes through this so a ceiling key matches the group name a child
+    actually sees.
+    """
     candidates = {
-        connector.raw_id: f"connector_{_normalize_segment(connector.alias)}"
-        for connector in connectors
+        raw_id: f"connector_{_normalize_segment(alias)}" for raw_id, alias in connectors
     }
     owners: dict[str, list[str]] = defaultdict(list)
     for raw_id, candidate in candidates.items():
         owners[candidate].append(raw_id)
     result: dict[str, str] = {}
     used = set(claimed)
-    for connector in connectors:
-        candidate = candidates[connector.raw_id]
+    for raw_id, _alias in connectors:
+        candidate = candidates[raw_id]
         if (
             candidate not in claimed
             and len(owners[candidate]) == 1
             and candidate not in used
         ):
-            result[connector.raw_id] = candidate
+            result[raw_id] = candidate
             used.add(candidate)
             continue
-        digest = hashlib.sha256(
-            b"connector\0" + connector.raw_id.encode("utf-8")
-        ).hexdigest()
-        result[connector.raw_id] = _unique_digest_name(
-            candidate, digest, used | claimed
-        )
-        used.add(result[connector.raw_id])
+        digest = hashlib.sha256(b"connector\0" + raw_id.encode("utf-8")).hexdigest()
+        result[raw_id] = _unique_digest_name(candidate, digest, used | claimed)
+        used.add(result[raw_id])
     return result
 
 
 def _tool_names(raw_names: list[str]) -> dict[str, str]:
+    return resolve_connector_tool_names(raw_names)
+
+
+def resolve_connector_tool_names(raw_names: list[str]) -> dict[str, str]:
+    """``_tool_names`` exposed for route enumeration: the programmatic name
+    each of a connector's tools lands under, collision-digest suffixed exactly
+    as the Runtime names them.
+    """
     return _resolve_normalized_names(
         sorted(set(raw_names)),
         normalize=_normalize_identifier,

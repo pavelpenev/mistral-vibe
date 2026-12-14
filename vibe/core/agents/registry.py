@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tomllib
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import ValidationError
 
@@ -26,6 +26,7 @@ from vibe.core.agents.models import (
 from vibe.core.config._setting_keys import UnusedConfigKeysError
 from vibe.core.config.builder import InvalidConfigError
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.config.harness_files._paths import GLOBAL_AGENTS_DIR
 from vibe.core.config.layer import ConfigLayer, RawConfig
 from vibe.core.config.layers.agent_profile import (
     APPROVAL_POLICY_LAYER,
@@ -524,6 +525,19 @@ class AgentRegistry:
             *mgr.project_agents_dirs,
             *mgr.user_agents_dirs,
         ])
+
+    def scope_of(self, path: Path) -> Literal["user", "project"]:
+        """The tier an agent file belongs to: ``'user'`` under the global agents
+        directory (``~/.vibe/agents``), ``'project'`` anywhere else — a repo's
+        ``.vibe/agents`` or a config ``agent_paths`` entry.
+
+        Classified by the configured search path, not by ``resolve()``: a
+        symlinked ``~/.vibe/agents`` must not reclassify the user's own files
+        as a project's just because the link points into one.
+        """
+        if path.is_relative_to(GLOBAL_AGENTS_DIR.path):
+            return "user"
+        return "project"
 
     def _migrate(self) -> None:
         try:

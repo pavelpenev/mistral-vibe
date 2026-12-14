@@ -225,6 +225,10 @@ class ConnectorRegistry:
     def get_connector_names(self) -> list[str]:
         return list(self._connector_names)
 
+    def connector_id_for(self, alias: str) -> str | None:
+        """The raw connector id an alias is published under, if it is registered."""
+        return self._alias_to_id.get(alias)
+
     def get_catalog_tools(self, alias: str) -> tuple[ConnectorToolDefinition, ...]:
         entry = next(
             (item for item in self._catalog_entries if item.alias == alias), None

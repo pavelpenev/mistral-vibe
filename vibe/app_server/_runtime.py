@@ -85,6 +85,7 @@ from vibe.app_server._credential_selection import (
     DesktopCredentialUnavailable,
     _uses_extension_oidc,
 )
+from vibe.app_server._goal import GOAL_TOOL_NAMES
 from vibe.app_server._hook_matcher import count_scoped_post_agent_matches
 from vibe.app_server._hook_process import HookProcess
 from vibe.app_server._host import HostRequestHandler
@@ -110,8 +111,14 @@ from vibe.app_server._launch_context import (
 )
 from vibe.app_server._legacy_import import LegacySessionStore
 from vibe.app_server._local_client_hooks import merge_client_hooks
+from vibe.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
 from vibe.app_server._pr_attach import pull_request_list_tools_offered
-from vibe.app_server._pr_auto_fix import pull_request_tools_offered
+from vibe.app_server._pr_auto_fix import (
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    pull_request_tools_offered,
+)
+from vibe.app_server._pr_auto_merge import SET_PR_AUTO_MERGE_TOOL_NAME
+from vibe.app_server._project_moves import PROJECT_TOOL_NAMES
 from vibe.app_server._projection import (
     project_config_view,
     project_selection,
@@ -119,6 +126,10 @@ from vibe.app_server._projection import (
 )
 from vibe.app_server._provided_tools import (
     TODO_TOOL_NAME,
+    USER_QUESTION,
+    USER_QUESTION_GROUP,
+    VIBE_PROVIDED_TOOL_NAMES,
+    VIBE_TOOL_GROUP,
     effective_web_search_permission,
     enter_worktree_offered,
     has_explicit_web_search_config,
@@ -3332,6 +3343,10 @@ class HarnessProcess:
                             derived_tools.get_tool_config(name).permission
                         ),
                         completion_route=completion_route,
+                        # Definitions only: no profile is built against this
+                        # catalogue, so it carries no routes to measure.
+                        root_only=frozenset(),
+                        provided_routes={},
                     ),
                     reserved=plugin_agent_names(plugin_agents),
                 )
@@ -4253,6 +4268,8 @@ class HarnessProcess:
         inherited_instructions: Callable[
             [Mapping[str, Any], Collection[str]], str | None
         ],
+        plugin_mcp: PluginMCPCatalog | None = None,
+        connector_registry: ConnectorRegistry | None = None,
     ) -> AgentToolsFactory:
         """The catalogue each declared agent's profile is measured against."""
 
@@ -4268,6 +4285,17 @@ class HarnessProcess:
                 harness_files=session_config.harness_files,
             )
             available = frozenset(tools.available_tools)
+            # Also re-derived per bind, so an MCP server or connector connected
+            # since the last bind is enumerated here. One connected after this
+            # bind is absent from the route set and so falls into the ceiling's
+            # absent-means-deny until the next rebind: conservative, never an
+            # accidental inherit.
+            routes = _provided_route_universe(
+                plugin_mcp=plugin_mcp,
+                connector_registry=connector_registry,
+                client_groups=self._client_tools.groups,
+                session_mcp=_session_mcp_tool_names(current),
+            )
             return AgentToolCatalogue(
                 available=available,
                 permission_of=lambda name: tools.get_tool_config(name).permission,
@@ -4276,6 +4304,10 @@ class HarnessProcess:
                 ),
                 completion_route=completion_route,
                 inherited_instructions=inherited_instructions,
+                root_only=_ROOT_ONLY_TOOL_ROUTES,
+                provided_routes={
+                    route: _session_route_permission(route, tools) for route in routes
+                },
             )
 
         return agent_tools
@@ -4347,6 +4379,8 @@ class HarnessProcess:
             subagent_permissions=subagent_permissions,
             completion_route=completion_route,
             inherited_instructions=inherited_instructions,
+            plugin_mcp=plugin_mcp,
+            connector_registry=connector_registry,
         )
         provider = UnifiedPluginProvider(
             storage_root=Path(config.session_logging.save_dir),
@@ -5060,6 +5094,218 @@ def _rust_provided_tool_mode(
             return "allow"
 
 
+_ROOT_ONLY_TOOL_ROUTES: frozenset[str] = frozenset([
+    USER_QUESTION,
+    *(
+        f"{VIBE_TOOL_GROUP}.{name}"
+        for name in (
+            *GOAL_TOOL_NAMES,
+            *PROJECT_TOOL_NAMES,
+            SET_PR_AUTO_FIX_TOOL_NAME,
+            SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+            SET_PR_AUTO_MERGE_TOOL_NAME,
+        )
+    ),
+])
+"""The ``group.tool`` routes only the root Session may call.
+
+Mirrors ``AppServerTools.root_only`` (built in
+``_unified_harness_backend_adapter._app_server_tools``): a subagent must not
+end or replace its root's goal, move its session, set its PR automations, or
+ask the user itself — a child puts its question in its result and its parent
+answers it.
+"""
+
+
+def _cached_mcp_tool_names(cache_root: Path) -> dict[str, list[str]]:
+    """Best-effort map of MCP server name to the remote tool names its cached
+    descriptor records hold.
+
+    The persistent descriptor cache is what a session's Runtime writes after
+    discovery, so it is the one bind-time source of a configured server's tool
+    names. A record that fails to parse is skipped; a route the live session
+    never advertises is inert anyway, since the ceiling is only consulted for
+    routes present in the child's tool groups.
+    """
+    names: dict[str, set[str]] = {}
+    for record in sorted(cache_root.glob("*/*.json")):
+        try:
+            payload = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        source = payload.get("sourceName")
+        descriptors = payload.get("descriptors")
+        if not isinstance(source, str) or not isinstance(descriptors, list):
+            continue
+        tools = names.setdefault(source, set())
+        remote_names = [
+            descriptor["remoteName"]
+            for descriptor in descriptors
+            if isinstance(descriptor, dict)
+            and isinstance(descriptor.get("remoteName"), str)
+        ]
+        tools.update(remote_names)
+    return {name: sorted(tools) for name, tools in names.items() if tools}
+
+
+def _session_mcp_tool_names(config: VibeConfigSchema) -> dict[str, list[str]]:
+    """Each configured, enabled MCP server's cached tool names, minus its
+    disabled tools.
+
+    A server never discovered contributes no routes, so a ceiling measured
+    before its first connection denies its group (absent-means-deny) until a
+    rebind sees the cached descriptors.
+    """
+    if not config.enable_mcp:
+        return {}
+    from vibe.app_server._mcp_paths import mcp_descriptor_cache_root
+
+    cached = _cached_mcp_tool_names(mcp_descriptor_cache_root(config))
+    routes: dict[str, list[str]] = {}
+    for server in config.mcp_servers:
+        tools = cached.get(server.name)
+        if server.disabled or not tools:
+            continue
+        disabled = non_blank_patterns(server.disabled_tools)
+        routes[server.name] = [
+            tool for tool in tools if not (disabled and name_matches(tool, disabled))
+        ]
+    return routes
+
+
+def _provided_route_universe(
+    *,
+    plugin_mcp: PluginMCPCatalog | None = None,
+    connector_registry: ConnectorRegistry | None = None,
+    client_groups: Sequence[RustToolGroupDefinition] = (),
+    session_mcp: Mapping[str, Sequence[str]] | None = None,
+) -> frozenset[str]:
+    """Every ``group.tool`` route the session can offer a child.
+
+    The app server's own (``vibe.*`` and ``ui.*``), the client's declared
+    groups, the configured MCP servers' cached tools, the plugin MCP servers'
+    and the connectors' tools. MCP and connector routes are named through the
+    same naming logic the Runtime's route snapshots use
+    (``resolve_mcp_group_names``/``resolve_connector_group_names`` and the
+    per-tool resolvers), so a group or tool whose normalized name collides is
+    enumerated under its collision-digest-suffixed name — the name the child
+    actually sees — rather than a name no ceiling holds. Routes the session
+    does not actually offer are inert: the ceiling is only consulted for
+    routes present in the child's tool groups.
+
+    ``session_mcp`` maps each configured MCP server's name to its tool names
+    as the persistent descriptor cache last discovered them; a server whose
+    tools were never discovered contributes no routes, and absent-means-deny
+    keeps its group off an inheriting child until a rebind sees them.
+    """
+    from mistralai_vibe_local_harness.vibe._connector_naming import (
+        resolve_connector_group_names,
+        resolve_connector_tool_names,
+    )
+    from mistralai_vibe_local_harness.vibe._mcp_naming import (
+        resolve_mcp_group_names,
+        resolve_mcp_tool_names,
+    )
+
+    routes = set(VIBE_PROVIDED_TOOL_NAMES)
+    routes.add(USER_QUESTION)
+    for group in client_groups:
+        routes.update(f"{group.name}.{tool.name}" for tool in group.tools)
+    # The names the session's own groups already claim, so an MCP or connector
+    # group colliding with one takes its digest-suffixed name, as at runtime.
+    claimed = {VIBE_TOOL_GROUP, USER_QUESTION_GROUP}
+    claimed.update(group.name for group in client_groups)
+    mcp_servers: list[tuple[str, list[str]]] = [
+        (name, list(tools)) for name, tools in sorted((session_mcp or {}).items())
+    ]
+    if plugin_mcp is not None:
+        mcp_servers.extend(
+            (source.name, [tool.name for tool in source.tools])
+            for source in plugin_mcp.sources()
+        )
+    if mcp_servers:
+        group_names = resolve_mcp_group_names(
+            [name for name, _ in mcp_servers], set(claimed)
+        )
+        for name, raw_tools in mcp_servers:
+            group = group_names[name]
+            tool_names = resolve_mcp_tool_names(raw_tools)
+            routes.update(f"{group}.{tool_names[tool]}" for tool in raw_tools)
+        claimed.update(group_names.values())
+    if connector_registry is not None:
+        pairs = [
+            (connector_registry.connector_id_for(alias) or alias, alias)
+            for alias in connector_registry.get_connector_names()
+            if connector_registry.is_connected(alias)
+        ]
+        group_names = resolve_connector_group_names(pairs, set(claimed))
+        for raw_id, alias in pairs:
+            group = group_names[raw_id]
+            tools = connector_registry.get_catalog_tools(alias)
+            tool_names = resolve_connector_tool_names([tool.name for tool in tools])
+            routes.update(f"{group}.{tool_names[tool.name]}" for tool in tools)
+    return frozenset(routes)
+
+
+def _session_route_permission(route: str, tools: ToolManager) -> ToolPermission:
+    """The session's own permission for one provided ``group.tool`` route."""
+    group, _, tool = route.partition(".")
+    if group in {VIBE_TOOL_GROUP, USER_QUESTION_GROUP}:
+        return tools.get_tool_config(
+            VIBE_PROVIDED_TOOL_NAMES.get(route, tool)
+        ).permission
+    # MCP, connector and client tools have no ``[tools.*]`` stanza; the session
+    # gates them through its provided-tool approval mode, which asks under the
+    # default policy. ASK is that mode's default and the fail-safe reading:
+    # the ceiling never grants past it, and the Runtime takes the stricter of
+    # the ceiling and the session's actual mode, so a session running a wider
+    # provided-tool mode is not widened for a child by this value.
+    return ToolPermission.ASK
+
+
+def rust_agent_provided_tool_ceiling(
+    provided_routes: Mapping[str, ToolPermission],
+    root_only: AbstractSet[str],
+    overrides: Mapping[str, Any],
+) -> dict[str, Literal["allow", "ask", "deny"]]:
+    """The ceiling over provided ``group.tool`` routes, never a grant.
+
+    Every session route gets an entry: one absent from the profile's
+    ``enabled_tools``/``disabled_tools`` globs, or one in ``root_only``, is
+    ``deny`` — root-only is denied whatever the profile declares. The rest
+    takes the profile's ``tools.<route>.permission`` restricted to the
+    narrowing pair: ``never`` denies, ``ask`` asks, and anything wider (or
+    undeclared) falls back to the session's own permission for the route, so a
+    profile can narrow a provided tool but never grant it past what the
+    session holds. The Runtime takes the stricter of this and the parent's
+    mode, exactly as for builtins.
+
+    Globs and ``tools.*`` stanzas match a route whole (``vibe.web_search``)
+    or, when they name no group (``web_search``), the tool part of any
+    group's route — a profile written against a tool name works whichever
+    group serves it.
+    """
+    narrowed = _profile_routes(set(provided_routes), overrides)
+    per_tool = overrides.get("tools")
+    per_tool = per_tool if isinstance(per_tool, Mapping) else {}
+
+    ceiling: dict[str, Literal["allow", "ask", "deny"]] = {}
+    for route, session_permission in provided_routes.items():
+        if route in root_only or route not in narrowed:
+            ceiling[route] = "deny"
+            continue
+        entry = _route_tool_entry(per_tool, route)
+        declared = entry.get("permission") if isinstance(entry, Mapping) else None
+        if declared in {"ask", "never"}:
+            permission = _declared_permission(entry, route, provided_routes.__getitem__)
+        else:
+            permission = session_permission
+        ceiling[route] = _RUST_MODE_BY_PERMISSION[permission]
+    return ceiling
+
+
 def rust_agent_tool_ceiling(
     available_tools: set[str],
     permission_of: Callable[[str], ToolPermission],
@@ -5114,6 +5360,48 @@ def _profile_tools(available_tools: set[str], overrides: Mapping[str, Any]) -> s
         if (not enabled or name_matches(name, enabled))
         and not (disabled and name_matches(name, disabled))
     }
+
+
+def _route_name_matches(route: str, patterns: list[str]) -> bool:
+    """Glob match for one provided ``group.tool`` route.
+
+    A pattern that names a group (``vibe.web_search``, ``mcp_*.*``) is matched
+    against the whole route; a bare pattern (``web_search``) is matched against
+    the tool part of the route as well, so it hits the tool in any group that
+    serves it.
+    """
+    if name_matches(route, patterns):
+        return True
+    _, _, tool = route.partition(".")
+    return bool(tool) and name_matches(tool, [p for p in patterns if "." not in p])
+
+
+def _profile_routes(routes: set[str], overrides: Mapping[str, Any]) -> set[str]:
+    """The provided ``group.tool`` routes a profile leaves its child.
+
+    Like ``_profile_tools``, but route-aware: a bare glob names a tool in any
+    group, not a route of that exact spelling.
+    """
+    enabled = _glob_patterns(overrides.get("enabled_tools"))
+    disabled = _glob_patterns(overrides.get("disabled_tools"))
+    return {
+        route
+        for route in routes
+        if (not enabled or _route_name_matches(route, enabled))
+        and not (disabled and _route_name_matches(route, disabled))
+    }
+
+
+def _route_tool_entry(per_tool: Mapping[str, Any], route: str) -> Any:
+    """The ``tools.*`` stanza for one provided route, whole-name first.
+
+    ``tools.vibe.web_search`` beats the bare ``tools.web_search``, which
+    applies to the tool in any group.
+    """
+    entry = per_tool.get(route)
+    if entry is None and "." in route:
+        entry = per_tool.get(route.partition(".")[2])
+    return entry
 
 
 def _declared_permission(

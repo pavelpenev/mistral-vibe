@@ -523,6 +523,18 @@ class DeclaredAgentTypeProfile(SubagentModel):
     tool_ceiling: dict[RustRuntimeBuiltinToolName, Literal["allow", "ask", "deny"]] = (
         Field(default_factory=dict)
     )
+    # Whether the child inherits the root Session's provided tool groups, and so
+    # the tools a Session API client declared on its root. ``False`` keeps the
+    # declared agent type on its own tools only.
+    inherit_session_tools: bool = False
+    # ``provided_tool_ceiling`` is a ceiling over provided tools, never a grant:
+    # a ``group.tool`` route absent from it is denied in the child, exactly as
+    # ``tool_ceiling.get(name, "deny")`` denies a builtin absent from
+    # ``tool_ceiling``; a route present in it is resolved against the parent's
+    # own mode by taking the stricter of the two.
+    provided_tool_ceiling: dict[str, Literal["allow", "ask", "deny"]] = Field(
+        default_factory=dict
+    )
     # Like the Host's skill config: enabled wins, an invalid ``re:`` is skipped.
     enabled_skills: list[str] = Field(default_factory=list)
     disabled_skills: list[str] = Field(default_factory=list)

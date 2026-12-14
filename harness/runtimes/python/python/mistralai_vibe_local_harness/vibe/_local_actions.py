@@ -797,6 +797,8 @@ class _LocalActionState:
         classify_model: str = DEFAULT_SMART_APPROVE_MODEL,
         provided_tool_modes: Mapping[str, ProvidedToolApproval] | None = None,
         declared_tool_groups: Callable[[], frozenset[str]] = frozenset,
+        provided_tool_ceiling: Mapping[str, Literal["allow", "ask", "deny"]]
+        | None = None,
     ) -> None:
         self._config = config
         self._model_execution_sink: Callable[[RustLLMCallAction, str], None] | None = (
@@ -812,6 +814,11 @@ class _LocalActionState:
         # The groups a Session API client declared, read per call: a client can
         # declare others between Turns. They are gated at ``declared_tool_mode``.
         self._declared_tool_groups = declared_tool_groups
+        # A declared inheriting child's ceiling over provided ``group.tool``
+        # routes, enforced at the gate before any approval-mode shortcut (see
+        # ``_ceiling_denial``). ``None`` — a root or a non-inheriting child —
+        # leaves provided routes to the mode and resolver alone.
+        self._provided_tool_ceiling = provided_tool_ceiling
         self._hook_handlers = hook_handlers
         self._session_id = session_id
         # The shell's login profile runs once per session, not per command.
@@ -2064,6 +2071,14 @@ class _LocalActionState:
         calls it covers instead of prompting for each of them.
         """
         self._resolved_authorized_paths.pop(action.action_id, None)
+        # The inheriting child's provided-route ceiling is enforced before the
+        # mode shortcut: under ``bypass_approval`` an ``ask`` mode becomes
+        # ``allow`` here and would run a ceiling-denied route unasked, since
+        # the permission resolver (which also applies the ceiling) is only
+        # consulted on the ``ask`` path below.
+        ceiling_denial = self._ceiling_denial(action)
+        if ceiling_denial is not None:
+            return ceiling_denial
         mode = approval_mode(mode, bypass_approval=self._config.bypass_approval)
         if (
             mode == "allow"
@@ -2090,6 +2105,32 @@ class _LocalActionState:
             return await self._apply_approval_mode(
                 action, outcome.decision, outcome, reason=held
             )
+
+    def _ceiling_denial(self, action: GatedToolAction) -> RustEvent | None:
+        """A failed event for a provided route the inheriting child's ceiling
+        refuses, or ``None``.
+
+        Only a declared inheriting child carries a ceiling (``None``
+        otherwise), and only provided/MCP/connector routes are judged by it:
+        builtins keep their narrowed-mode path. A route the ceiling denies or
+        does not name at all is refused here, whatever the approval mode —
+        this runs before the mode shortcut in ``_gate_tool_call``, so it holds
+        under ``bypass_approval`` and auto-approved sessions too.
+        """
+        ceiling = self._provided_tool_ceiling
+        if ceiling is None or not isinstance(action, RustProvidedToolCallAction):
+            return None
+        tool_name = gated_tool_name(action)
+        if ceiling.get(tool_name, "deny") != "deny":
+            return None
+        self._publish_gate(action, "policy_deny")
+        self._record_approval_meta(action.action_id, "skip", "never", "never")
+        self._resolved_authorized_paths.pop(action.action_id, None)
+        return _failed_tool_action(
+            action,
+            code="tool_denied",
+            message=f"Tool '{tool_name}' is not available to this subagent",
+        )
 
     async def _held_permission(
         self, action: GatedToolAction

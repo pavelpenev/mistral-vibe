@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import copy
 from enum import StrEnum
-from typing import TYPE_CHECKING, Final
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Literal
 
 from vibe.core.agents.diagnostics import excluded_agent_message
 from vibe.core.agents.models import (
@@ -363,6 +364,13 @@ class AgentManager:
             for a in self.available_agents.values()
             if a.agent_type == AgentType.SUBAGENT
         ]
+
+    def scope_of(self, path: Path) -> Literal["user", "project"]:
+        """The tier an agent file belongs to: ``'user'`` under ``~/.vibe/agents``,
+        ``'project'`` for a repo's ``.vibe/agents`` or a config ``agent_paths``
+        entry.
+        """
+        return self._registry.scope_of(path)
 
     def _is_primary(self, name: str) -> bool:
         profile = self._discovered.get(name)
