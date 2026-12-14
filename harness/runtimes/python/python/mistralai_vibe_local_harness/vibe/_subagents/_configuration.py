@@ -70,6 +70,16 @@ class LocalChildSessionBinding(ResolvedChildSessionBinding):
     # Session API client declared on its root. A declared agent type has its
     # own tools only.
     inherits_tool_groups: bool = True
+    # Whether spawning the child restores the parent's plugin definitions into
+    # its Core config. A declared agent type runs its declared configuration,
+    # so its ``plugins`` stay empty even when it inherits tool groups.
+    restores_plugins: bool = True
+    # The provided-tool ceiling, as ``group.tool`` routes, of an inheriting
+    # declared child; ``None`` when the binding carries no ceiling. It is the
+    # same ceiling its ``core_config.capabilities.tool_groups`` were filtered
+    # with, and the Host applies it to the parent's declared client groups an
+    # inheriting child takes, so a route it denies is never advertised.
+    provided_tool_ceiling: Mapping[str, Literal["allow", "ask", "deny"]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +93,12 @@ class ResolvedSubagentConfiguration:
     # Declared agent types the host rejected, by name, with the reason a spawn
     # reports. A name never appears here and in ``bindings`` at once.
     rejected_agent_types: dict[str, str] = field(default_factory=dict)
+    # The integration authority the root resolved, handed to declared bindings
+    # unchanged; ``None`` when the root resolved none.
+    integration_authority: dict | None = None
+    # Provided tools, as ``group.tool`` routes, that the root Session advertises
+    # but no child does.
+    root_only_tools: frozenset[str] = frozenset()
 
 
 def _adapter_limits(adapter: LocalRuntimeAdapterConfig) -> SubagentLimits:
@@ -168,6 +184,8 @@ def resolve_subagent_configuration(
         policy_ceiling=policy,
         bindings=bindings,
         limits=_adapter_limits(adapter),
+        integration_authority=integration_authority,
+        root_only_tools=frozenset(root_only_tools),
     )
 
 
@@ -206,6 +224,8 @@ def resolve_declared_agent_types(
             profile,
             policy_digest=policy_digest,
             permission_resolver=(permission_resolvers or {}).get(profile.agent_type),
+            integration_authority=configuration.integration_authority,
+            root_only_tools=configuration.root_only_tools,
         )
     # A name another source binds is not missing, so its rejection is moot.
     rejected_agent_types = dict(configuration.rejected_agent_types)
@@ -218,6 +238,8 @@ def resolve_declared_agent_types(
         bindings=bindings,
         limits=configuration.limits,
         rejected_agent_types=rejected_agent_types,
+        integration_authority=configuration.integration_authority,
+        root_only_tools=configuration.root_only_tools,
     )
 
 
@@ -228,7 +250,13 @@ def _declared_binding(
     *,
     policy_digest: str,
     permission_resolver: PermissionResolver | None,
+    integration_authority: dict | None,
+    root_only_tools: frozenset[str],
 ) -> LocalChildSessionBinding:
+    # An inheriting child takes its parent's provided tool groups, cut to the
+    # routes its provided-tool ceiling allows; a non-inheriting one keeps its
+    # own tools only.
+    inheriting = profile.inherit_session_tools
     child_config = _child_core_config(
         config,
         system_instructions=(
@@ -245,13 +273,20 @@ def _declared_binding(
             if profile.instructions is not None
             else config.system_instructions
         ),
+        root_only_tools=root_only_tools if inheriting else (),
     )
+    if inheriting:
+        tool_groups = _within_provided_tool_ceiling(
+            child_config.capabilities.tool_groups, profile.provided_tool_ceiling
+        )
+    else:
+        tool_groups = []
     # Filter both what Core advertises and what the Runtime answers ``skill.read`` with.
     child_config = child_config.model_copy(
         update={
             "capabilities": child_config.capabilities.model_copy(
                 update={
-                    "tool_groups": [],
+                    "tool_groups": tool_groups,
                     "skills": [
                         skill
                         for skill in child_config.capabilities.skills
@@ -300,15 +335,32 @@ def _declared_binding(
         template_digest=_binding_digest(
             child_config,
             child_adapter,
-            profile=f"declared:{profile.authority_digest}:{profile.agent_type}",
-            integration_authority=None,
+            profile=_declared_profile_tag(profile, inheriting),
+            # An inheriting child resolves integrations exactly as its parent
+            # does; a non-inheriting one gets none.
+            integration_authority=integration_authority if inheriting else None,
         ),
         policy_ceiling_digest=policy_digest,
         core_config=child_config,
         adapter_config=child_adapter,
-        integrations_enabled=False,
-        inherits_tool_groups=False,
+        integrations_enabled=inheriting,
+        inherits_tool_groups=inheriting,
+        # A declared child runs its declared configuration: the parent's plugin
+        # definitions are never restored into it, inheriting or not.
+        restores_plugins=False,
+        provided_tool_ceiling=(
+            dict(profile.provided_tool_ceiling) if inheriting else None
+        ),
     )
+
+
+def _declared_profile_tag(profile: DeclaredAgentTypeProfile, inheriting: bool) -> str:
+    tag = f"declared:{profile.authority_digest}:{profile.agent_type}"
+    if inheriting:
+        # The ceiling decides what the child inherits, so it moves the digest.
+        ceiling = dict(sorted(profile.provided_tool_ceiling.items()))
+        tag = f"{tag}:{_digest(cast(JsonValue, ceiling))}"
+    return tag
 
 
 def _narrow(
@@ -544,6 +596,31 @@ def _without_root_only_tools(
             tool
             for tool in group.tools
             if f"{group.name}.{tool.name}" not in root_only_tools
+        ]
+        if len(tools) == len(group.tools):
+            kept.append(group)
+        elif tools:
+            kept.append(group.model_copy(update={"tools": tools}, deep=True))
+    return kept
+
+
+def _within_provided_tool_ceiling(
+    groups: Sequence[RustToolGroupDefinition],
+    ceiling: Mapping[str, Literal["allow", "ask", "deny"]],
+) -> list[RustToolGroupDefinition]:
+    """Drop the routes ``ceiling`` denies or does not name, and any group they leave empty.
+
+    A ``group.tool`` route absent from ``ceiling`` is denied, exactly as a
+    builtin absent from ``tool_ceiling`` is. Routes are matched literally: the
+    Harness stays glob-free, and globs are folded into the ceiling before it
+    arrives.
+    """
+    kept: list[RustToolGroupDefinition] = []
+    for group in groups:
+        tools = [
+            tool
+            for tool in group.tools
+            if ceiling.get(f"{group.name}.{tool.name}", "deny") != "deny"
         ]
         if len(tools) == len(group.tools):
             kept.append(group)

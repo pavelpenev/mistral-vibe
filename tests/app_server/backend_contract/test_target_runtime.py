@@ -14292,6 +14292,17 @@ def _declare_reviewer(config_dir: Path, rules: str = "") -> None:
     )
 
 
+def _declare_workspace_reviewer(workspace: Path, rules: str = "") -> None:
+    """The project's agent type ``reviewer``, under the workspace's
+    ``.vibe/agents`` — the project tier, which stays isolated by default.
+    """
+    agents = workspace / ".vibe" / "agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "reviewer.toml").write_text(
+        _REVIEWER.format(rules=rules), encoding="utf-8"
+    )
+
+
 def _system_text(request: httpx.Request) -> str:
     return " ".join(
         str(item.get("content"))
@@ -14342,14 +14353,19 @@ async def test_a_declared_subagent_runs_on_its_profiles_model_and_instructions(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("alternate_model", "mcp_server")
-async def test_a_declared_subagent_does_not_inherit_root_mcp_tools(
+async def test_a_project_tier_declared_subagent_does_not_inherit_root_mcp_tools(
     vibe_client: AppServerClient,
     workspace: Path,
     config_dir: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    _declare_reviewer(config_dir)
+    """The ``reviewer`` declared in the workspace's ``.vibe/agents`` is the
+    project tier, which does not inherit the session's tools by default: the
+    subagent is offered none of the root's MCP tools.
+    """
+    _declare_workspace_reviewer(workspace)
+    trusted_folders_manager.trust_for_session(workspace)
 
     def answer(request: httpx.Request) -> httpx.Response:
         if _is_child_call(request):
@@ -14361,10 +14377,13 @@ async def test_a_declared_subagent_does_not_inherit_root_mcp_tools(
         )
 
     target_model.mock(side_effect=answer)
-    session_id = await _start_auto_approved(vibe_client, workspace)
+    try:
+        session_id = await _start_auto_approved(vibe_client, workspace)
 
-    await _run_turn(vibe_client, session_id, "delegate")
-    await _settled(vibe_client, session_id)
+        await _run_turn(vibe_client, session_id, "delegate")
+        await _settled(vibe_client, session_id)
+    finally:
+        trusted_folders_manager.revoke_session_trust(workspace)
 
     [child_call] = [
         call.request for call in target_model.calls if _is_child_call(call.request)
@@ -14373,6 +14392,180 @@ async def test_a_declared_subagent_does_not_inherit_root_mcp_tools(
         t["function"]["name"] for t in json.loads(child_call.content).get("tools", [])
     ]
     assert not any("echo" in name for name in child_tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_model")
+async def test_a_user_tier_declared_subagent_is_offered_and_can_call_web_search(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    respx_mock: respx.MockRouter,
+) -> None:
+    """*Prepare*: ``[tools.web_search]`` allowed, and the user-tier
+    ``reviewer`` (``~/.vibe/agents``, inheriting by default) whose model calls
+    ``vibe.web_search``.
+    *Do*: Run the root's Turn and wait for the subagent.
+    *Assert*: The root and the subagent are both offered ``web_search``, and
+    the subagent's call runs and the model reads the answer.
+    """
+    # Prepare
+    from tests.app_server.web_tools.test_web_search import _ok_conversation_payload
+
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config.setdefault("tools", {})["web_search"] = {"permission": "ask"}
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    respx_mock.post("https://api.mistral.ai/v1/conversations").mock(
+        return_value=httpx.Response(
+            200,
+            json=_ok_conversation_payload(
+                answer_chunks=[{"type": "text", "text": "The answer is 42."}]
+            ),
+        )
+    )
+    _declare_reviewer(config_dir)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return backend_contract_mistral_response("reviewed")
+            return _tool_call(
+                backend_contract_mistral_response,
+                "web_search",
+                {"query": "meaning of life"},
+            )
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(
+            backend_contract_mistral_response, extra='config_name:"reviewer"'
+        )
+
+    target_model.mock(side_effect=answer)
+    session_id = await _start_auto_approved(vibe_client, workspace)
+
+    # Do
+    await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
+
+    # Assert
+    child_calls = [
+        call.request for call in target_model.calls if _is_child_call(call.request)
+    ]
+    [root_call, *_] = [
+        call.request for call in target_model.calls if not _is_child_call(call.request)
+    ]
+    offered_child = {
+        t["function"]["name"]
+        for t in json.loads(child_calls[0].content).get("tools", [])
+    }
+    offered_root = {
+        t["function"]["name"] for t in json.loads(root_call.content).get("tools", [])
+    }
+    assert "web_search" in offered_root
+    assert "web_search" in offered_child
+    assert any("The answer is 42." in r for r in _tool_results(child_calls[-1]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_model")
+async def test_an_inheriting_declared_subagent_cannot_call_a_root_only_route(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: The user-tier ``reviewer``, which inherits the session's
+    tools, whose model calls the root-only ``create_goal``.
+    *Do*: Run the root's Turn and wait for the subagent.
+    *Assert*: The call is refused without running: the provided-tool ceiling
+    hard-denies root-only routes whatever the profile declares.
+    """
+    # Prepare
+    _declare_reviewer(config_dir)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return backend_contract_mistral_response("reviewed")
+            return _tool_call(
+                backend_contract_mistral_response, "create_goal", {"objective": "Mine"}
+            )
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(
+            backend_contract_mistral_response, extra='config_name:"reviewer"'
+        )
+
+    target_model.mock(side_effect=answer)
+    session_id = await _start_auto_approved(vibe_client, workspace)
+
+    # Do
+    await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
+
+    # Assert
+    child_calls = [
+        call.request for call in target_model.calls if _is_child_call(call.request)
+    ]
+    results = _tool_results(child_calls[-1])
+    assert any(
+        "Tool 'vibe.create_goal' is not available to agent 'reviewer'" in r
+        for r in results
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_model")
+async def test_a_non_inheriting_declared_subagent_is_refused_a_root_only_call(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: The project-tier ``reviewer`` (not inheriting), whose model
+    calls the root-only ``create_goal``.
+    *Do*: Run the root's Turn and wait for the subagent.
+    *Assert*: The call is refused without running: only the main agent can
+    call a root-only route.
+    """
+    # Prepare
+    _declare_workspace_reviewer(workspace)
+    trusted_folders_manager.trust_for_session(workspace)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return backend_contract_mistral_response("reviewed")
+            return _tool_call(
+                backend_contract_mistral_response, "create_goal", {"objective": "Mine"}
+            )
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(
+            backend_contract_mistral_response, extra='config_name:"reviewer"'
+        )
+
+    target_model.mock(side_effect=answer)
+    try:
+        session_id = await _start_auto_approved(vibe_client, workspace)
+
+        # Do
+        await _run_turn(vibe_client, session_id, "delegate")
+        await _settled(vibe_client, session_id)
+    finally:
+        trusted_folders_manager.revoke_session_trust(workspace)
+
+    # Assert
+    child_calls = [
+        call.request for call in target_model.calls if _is_child_call(call.request)
+    ]
+    results = _tool_results(child_calls[-1])
+    assert any("Only the main agent can call vibe.create_goal" in r for r in results)
 
 
 @pytest.mark.parametrize(

@@ -18,7 +18,9 @@ from vibe.core.agents.models import (
     BuiltinAgentName,
 )
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config._setting_keys import UnusedConfigKeysError
 from vibe.core.config.builder import InvalidConfigError
+from vibe.core.config.harness_files._paths import GLOBAL_AGENTS_DIR
 from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
 from vibe.core.config.layers.overrides import OverridesLayer
@@ -966,3 +968,133 @@ async def test_the_orgs_lists_bound_every_policy_switch() -> None:
         match="Approval policy 'auto-approve' is disabled by your organization.",
     ):
         agents.switch_policy("auto-approve")
+
+
+class TestInheritSessionTools:
+    def test_the_key_is_kept_in_a_subagent_file(self, tmp_path: Path) -> None:
+        """*Prepare*: A subagent file sets ``inherit_session_tools``.
+        *Do*: Parse it.
+        *Assert*: The key stays in the profile's overrides; it is an
+        agent-file-only key, not a config field, so nothing ignores it.
+        """
+        path = tmp_path / "helper.toml"
+        path.write_text(
+            'description = "Helps"\n'
+            'agent_type = "subagent"\n'
+            "inherit_session_tools = true\n",
+            encoding="utf-8",
+        )
+
+        profile = AgentProfile.from_toml(path)
+
+        assert profile.overrides.get("inherit_session_tools") is True
+        assert "inherit_session_tools" not in profile.ignored_settings
+
+    def test_the_key_is_kept_in_an_agent_file(self, tmp_path: Path) -> None:
+        """*Prepare*: An agent file sets ``inherit_session_tools``.
+        *Do*: Parse it.
+        *Assert*: The key is one an agent may set, so it is kept rather than
+        ignored with the settings an agent may not set.
+        """
+        path = tmp_path / "helper.toml"
+        path.write_text(
+            'description = "Helps"\ninherit_session_tools = false\n', encoding="utf-8"
+        )
+
+        profile = AgentProfile.from_toml(path)
+
+        assert profile.overrides.get("inherit_session_tools") is False
+        assert "inherit_session_tools" not in profile.ignored_settings
+
+    def test_a_typo_of_the_key_is_still_refused_when_the_agent_is_used(
+        self,
+        tmp_path: Path,
+        build_config: ConfigBuilder,
+        load_orchestrator: OrchestratorLoader[VibeConfigSchema],
+    ) -> None:
+        """*Prepare*: An agent file writes ``inherit_session_tool`` (missing the
+        ``s``) under ``strict_config``.
+        *Do*: Start a session on that agent.
+        *Assert*: The unknown key is refused by name, as for any config file,
+        while the real key above is not.
+        """
+        agents_dir = _agents_dir(
+            tmp_path, reviewer='description = "R"\ninherit_session_tool = true\n'
+        )
+        orchestrator = load_orchestrator(
+            build_config(strict_config=True, agent_paths=[agents_dir])
+        )
+
+        assert "reviewer" in AgentManager(orchestrator).available_agents
+        with pytest.raises(UnusedConfigKeysError, match="inherit_session_tool"):
+            AgentManager(orchestrator, initial_agent="reviewer")
+
+
+class TestScopeOf:
+    @pytest.fixture
+    def manager(
+        self,
+        build_config: ConfigBuilder,
+        load_orchestrator: OrchestratorLoader[VibeConfigSchema],
+    ) -> AgentManager:
+        return AgentManager(load_orchestrator(build_config()))
+
+    def test_a_file_under_the_global_agents_dir_is_user_tier(
+        self, manager: AgentManager
+    ) -> None:
+        """An agent file under ``~/.vibe/agents`` is the user's own."""
+        path = GLOBAL_AGENTS_DIR.path / "helper.toml"
+
+        assert manager.scope_of(path) == "user"
+        assert manager._registry.scope_of(path) == "user"
+
+    def test_a_repo_agents_dir_is_project_tier(
+        self, manager: AgentManager, tmp_path: Path
+    ) -> None:
+        """A ``.vibe/agents`` under a project root is the project's."""
+        path = tmp_path / ".vibe" / "agents" / "helper.toml"
+
+        assert manager.scope_of(path) == "project"
+
+    def test_a_config_agent_paths_entry_is_project_tier(
+        self, manager: AgentManager, tmp_path: Path
+    ) -> None:
+        """A directory a config's ``agent_paths`` adds is the project's too,
+        not the user's, even outside the repo.
+        """
+        path = tmp_path / "elsewhere" / "agents" / "helper.toml"
+
+        assert manager.scope_of(path) == "project"
+
+    def test_a_user_tier_file_deeper_in_the_dir_is_user_tier(
+        self, manager: AgentManager
+    ) -> None:
+        """The whole tree under ``~/.vibe/agents`` is user tier."""
+        path = GLOBAL_AGENTS_DIR.path / "nested" / "helper.toml"
+
+        assert manager.scope_of(path) == "user"
+
+    def test_a_symlinked_user_agents_dir_stays_user_tier(
+        self, manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``~/.vibe/agents`` symlinked into a project must not reclassify the
+        user's files as the project's: the tier is read from the configured
+        search path, not from the resolved location.
+        """
+        import types
+
+        from vibe.core.agents import registry as registry_module
+
+        target = tmp_path / "project" / ".vibe" / "agents"
+        target.mkdir(parents=True)
+        link = tmp_path / "vibe-home" / "agents"
+        link.parent.mkdir()
+        link.symlink_to(target, target_is_directory=True)
+        monkeypatch.setattr(
+            registry_module, "GLOBAL_AGENTS_DIR", types.SimpleNamespace(path=link)
+        )
+
+        assert manager.scope_of(link / "helper.toml") == "user"
+        # The resolved target itself is not under the configured user dir as
+        # spelled, so it is the project's.
+        assert manager.scope_of(target / "helper.toml") == "project"

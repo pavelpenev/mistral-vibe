@@ -77,6 +77,13 @@ class AgentToolCatalogue:
     ``inherited_instructions`` returns the instructions a declared subagent
     without its own ``instructions`` or ``system_prompt_id`` runs instead of the
     parent's, or ``None`` to inherit the parent's instructions as-is.
+
+    ``root_only`` names the ``group.tool`` routes only the root Session may
+    call: a profile's provided-tool ceiling hard-denies them whatever the
+    profile declares. ``provided_routes`` maps every ``group.tool`` route the
+    session offers a child — the app server's own, its clients', MCP's and
+    connectors' — to the session's permission for it, which is what an
+    inheriting profile's ceiling is measured against.
     """
 
     available: frozenset[str]
@@ -89,6 +96,8 @@ class AgentToolCatalogue:
         [Mapping[str, Any], Collection[str]], str | None
     ] = _no_inherited_instructions
     loadable_skills: frozenset[str] = frozenset()
+    root_only: frozenset[str] = frozenset()
+    provided_routes: Mapping[str, ToolPermission] = field(default_factory=dict)
 
 
 class AgentToolsFactory(Protocol):
@@ -115,6 +124,10 @@ class AgentTypeSource:
     path: Path | None
     owner: str
     source_name: str
+    tier: str = "plugin"
+    """Where the file lives: ``'user'``, ``'project'``, or ``'plugin'`` (the
+    default, treated like ``'project'``: opt-in only).
+    """
 
     @property
     def location(self) -> str:
@@ -211,6 +224,7 @@ def workspace_agent_types(agents: AgentManager) -> tuple[AgentTypeSource, ...]:
                 path=path,
                 owner=WORKSPACE_OWNER,
                 source_name=path.name,
+                tier=agents.scope_of(path),
             )
         )
     return (*sources, *builtins)
@@ -261,6 +275,8 @@ def resolve_agent_types(
     duplicate can invalidate every other agent rather than just these two. A
     source that lands on a reserved name is dropped and reported.
     """
+    from vibe.app_server._subagent_permissions import within_ceiling
+
     definitions: list[RustAgentTypeDefinition] = []
     profiles: list[DeclaredAgentTypeProfile] = []
     report = _Report()
@@ -287,8 +303,20 @@ def resolve_agent_types(
         definitions.append(definition)
         profiles.append(profile)
         if tools.permission_resolver is not None:
-            permission_resolvers[profile.agent_type] = tools.permission_resolver(
-                source.profile.overrides
+            # The local child's per-call resolver consults the ceilings too: a
+            # builtin the tool ceiling denies never reaches it (the child's
+            # modes are narrowed to the ceiling), and a provided route an
+            # inheriting profile's provided ceiling denies or omits is refused
+            # here at call time, as on the target runtime's gate path.
+            permission_resolvers[profile.agent_type] = within_ceiling(
+                profile.agent_type,
+                profile.tool_ceiling,
+                tools.permission_resolver(source.profile.overrides),
+                provided_ceiling=(
+                    profile.provided_tool_ceiling
+                    if profile.inherit_session_tools
+                    else None
+                ),
             )
 
     return ResolvedAgentTypes(
@@ -393,11 +421,32 @@ def _profile(
         MAX_DECLARED_INSTRUCTION_CHARS,
         DeclaredAgentTypeProfile,
     )
-    from vibe.app_server._runtime import rust_agent_tool_ceiling
+    from vibe.app_server._runtime import (
+        rust_agent_provided_tool_ceiling,
+        rust_agent_tool_ceiling,
+    )
 
     overrides = source.profile.overrides
     ceiling = rust_agent_tool_ceiling(
         set(tools.available), tools.permission_of, overrides
+    )
+    inherit_declared = overrides.get("inherit_session_tools")
+    if inherit_declared is not None and not isinstance(inherit_declared, bool):
+        report.reject(source, "'inherit_session_tools' must be a boolean")
+        return None
+    # An explicit answer wins. Without one, an agent file the user wrote
+    # inherits the session's tools, while a project's or a plugin's stays on
+    # its own: opt-in only, never opt-out by default.
+    inherit = (
+        inherit_declared
+        if isinstance(inherit_declared, bool)
+        else source.tier == "user"
+    )
+    # A non-inheriting profile gets an empty route set, so its provided-tool
+    # ceiling is empty and the harness's absent-means-deny keeps it isolated,
+    # exactly as before inheritance existed.
+    provided_ceiling = rust_agent_provided_tool_ceiling(
+        tools.provided_routes if inherit else {}, tools.root_only, overrides
     )
     try:
         completion = tools.completion_route(overrides)
@@ -427,12 +476,20 @@ def _profile(
             profile_path=path,
             instructions=resolved_instructions,
             tool_ceiling=ceiling,
+            inherit_session_tools=inherit,
+            provided_tool_ceiling=provided_ceiling,
             # Discovery already validated these against the config schema.
             enabled_skills=overrides.get("enabled_skills", []),
             disabled_skills=overrides.get("disabled_skills", []),
             completion=completion,
             authority_digest=_authority_digest(
-                source, path, ceiling, resolved_instructions, completion
+                source,
+                path,
+                ceiling,
+                resolved_instructions,
+                completion,
+                inherit_session_tools=inherit,
+                provided_tool_ceiling=provided_ceiling,
             ),
         )
     except ValidationError as error:
@@ -446,6 +503,9 @@ def _authority_digest(
     ceiling: Mapping[RustRuntimeBuiltinToolName, str],
     instructions: str | None,
     completion: DeclaredCompletionRoute | None,
+    *,
+    inherit_session_tools: bool = False,
+    provided_tool_ceiling: Mapping[str, str] = {},
 ) -> str:
     # Folded into the binding's template digest. A child spawned under an older
     # authority keeps the template it was admitted with, and only the digest tells
@@ -458,9 +518,15 @@ def _authority_digest(
         "instructions": instructions,
         "ceiling": dict(sorted(ceiling.items())),
     }
-    # Only when set, so a profile on the session's model keeps its digest.
+    # Only when set, so a profile on the session's model keeps its digest —
+    # and a non-inheriting profile keeps the digest it had before session
+    # tool inheritance existed.
     if completion is not None:
         authority["completion"] = _route_authority(completion)
+    if inherit_session_tools:
+        authority["inherit_session_tools"] = True
+    if provided_tool_ceiling:
+        authority["provided_tool_ceiling"] = dict(sorted(provided_tool_ceiling.items()))
     payload = json.dumps(authority, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 

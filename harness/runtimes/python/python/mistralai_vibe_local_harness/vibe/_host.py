@@ -3573,7 +3573,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                         raise RuntimeError(
                             f"durable child Session store is missing: {identity.session_id}"
                         )
-                    if binding.integrations_enabled:
+                    # A declared agent type runs its declared configuration, so
+                    # its ``plugins`` stay empty even when it inherits the
+                    # parent's tool groups: no plugin definitions are restored.
+                    if binding.integrations_enabled and binding.restores_plugins:
                         parent = self._live_session(identity.parent_session_id)
                         if parent is None:
                             raise HarnessSessionNotFoundError(
@@ -3617,12 +3620,19 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     integrations_enabled=binding.integrations_enabled,
                     cached_from=store,
                     inherited_client_tools=(
-                        self._declared_client_tools(identity.parent_session_id)
+                        self._inherited_client_tools(
+                            identity.parent_session_id, binding
+                        )
                         if binding.inherits_tool_groups
                         else None
                     )
                     or (),
                     inherits_client_tools=binding.inherits_tool_groups,
+                    inherited_tool_ceiling=(
+                        binding.provided_tool_ceiling
+                        if binding.inherits_tool_groups
+                        else None
+                    ),
                 )
                 if binding.integrations_enabled:
                     # Ready the routes so a continued turn can dispatch them, but
@@ -4911,6 +4921,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         proven: _ProvenRestore | None = None,
         inherited_client_tools: Sequence[RustToolGroupDefinition] | None = None,
         inherits_client_tools: bool = True,
+        inherited_tool_ceiling: Mapping[str, Literal["allow", "ask", "deny"]]
+        | None = None,
     ) -> UnifiedHarnessSessionBackend:
         """Bind a stored Session to a live Runtime.
 
@@ -5018,8 +5030,14 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         )
         identity = stored.runtime_state.identity
         if isinstance(identity, SubagentSessionIdentity) and inherits_client_tools:
+            # The live refresh reads the root's declared tools through the same
+            # filter as the spawn: Core reconfigure refuses only plugin and
+            # integration name clashes, never a group outside the child's
+            # filtered capability set, so the ceiling travels with the read.
             client_tools.inherited = partial(
-                self._declared_client_tools, identity.parent_session_id
+                self._inherited_client_tools_with_ceiling,
+                identity.parent_session_id,
+                inherited_tool_ceiling,
             )
         own_capabilities = runtime_config.capabilities
         client_tools.withhold(runtime_config)
@@ -5122,6 +5140,16 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         client_tools.integration_group_names = _integration_group_names(
             mcp_runtime, connector_runtime
         )
+        # A declared inheriting child's ceiling also cuts the MCP/connector
+        # groups a snapshot push composes onto Core's capabilities, so a
+        # ceiling-denied or root-only route is never advertised to the child.
+        # ``None`` — a root or a non-inheriting child — leaves them whole.
+        route_ceiling = inherited_tool_ceiling
+        root_only_routes = (
+            frozenset(self._subagent_inputs().root_only_tools)
+            if route_ceiling is not None
+            else frozenset()
+        )
         if mcp_runtime is not None:
 
             async def accept_mcp_snapshot(snapshot: MCPRouteSnapshot) -> None:
@@ -5135,6 +5163,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                             if connector_runtime is not None
                             else None
                         ),
+                        route_ceiling=route_ceiling,
+                        root_only_routes=root_only_routes,
                     )
                 )
 
@@ -5152,6 +5182,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                             mcp_runtime.snapshot if mcp_runtime is not None else None
                         ),
                         connector_snapshot=lambda: snapshot,
+                        route_ceiling=route_ceiling,
+                        root_only_routes=root_only_routes,
                     )
                 )
 
@@ -5189,6 +5221,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 foreign_binding_ids=foreign_ids,
                 provided_tool_modes=provided_tool_modes,
                 declared_tool_groups=lambda: client_tools.group_names,
+                # A declared inheriting child's ceiling over provided routes,
+                # enforced at the call gate before any approval-mode shortcut.
+                provided_tool_ceiling=inherited_tool_ceiling,
             )
             if adapter_config is not None
             or provided_tool_executor is not None
@@ -6425,6 +6460,38 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             session_id
         )
         return session.client_tools.groups if session is not None else None
+
+    def _inherited_client_tools(
+        self, session_id: str, binding: LocalChildSessionBinding
+    ) -> tuple[RustToolGroupDefinition, ...] | None:
+        """The tools a loaded Session declares now, cut to what the child may take.
+
+        The generic child takes them whole. A declared child inheriting session
+        tools takes only the routes its binding's filtered capability set still
+        offers: a root-only route, or one the binding's provided-tool ceiling
+        denies or does not name, is never advertised, so a group is cut to the
+        surviving tools and a group left empty is dropped.
+        """
+        groups = self._declared_client_tools(session_id)
+        if groups is None:
+            return None
+        ceiling = binding.provided_tool_ceiling
+        if ceiling is None:
+            return tuple(groups)
+        root_only = frozenset(self._subagent_inputs().root_only_tools)
+        return _within_inherited_routes(groups, ceiling, root_only)
+
+    def _inherited_client_tools_with_ceiling(
+        self,
+        session_id: str,
+        ceiling: Mapping[str, Literal["allow", "ask", "deny"]] | None,
+    ) -> tuple[RustToolGroupDefinition, ...] | None:
+        """``_inherited_client_tools`` for a rebind that holds the ceiling, not the binding."""
+        groups = self._declared_client_tools(session_id)
+        if groups is None or ceiling is None:
+            return groups
+        root_only = frozenset(self._subagent_inputs().root_only_tools)
+        return _within_inherited_routes(groups, ceiling, root_only)
 
     def _connect_child_events(self, child: UnifiedHarnessSessionBackend) -> None:
         if child.ephemeral:
@@ -7972,7 +8039,13 @@ def _integration_tool_groups(
     *,
     mcp_snapshot: MCPRouteSnapshot | None,
     connector_snapshot: ConnectorRouteSnapshot | None,
+    route_ceiling: Mapping[str, Literal["allow", "ask", "deny"]] | None = None,
+    root_only_routes: frozenset[str] = frozenset(),
 ) -> list[RustToolGroupDefinition]:
+    # ``route_ceiling`` is a declared inheriting child's ceiling over provided
+    # routes: when set, the MCP/connector groups a snapshot offers are cut to
+    # the routes it allows, minus root-only, before they are advertised. The
+    # base groups are already cut where the child's config was built.
     mcp_groups = (
         [
             RustToolGroupDefinition(
@@ -8015,6 +8088,13 @@ def _integration_tool_groups(
         if connector_snapshot is not None
         else []
     )
+    if route_ceiling is not None:
+        mcp_groups = list(
+            _within_inherited_routes(mcp_groups, route_ceiling, root_only_routes)
+        )
+        connector_groups = list(
+            _within_inherited_routes(connector_groups, route_ceiling, root_only_routes)
+        )
     return [*base.tool_groups, *mcp_groups, *connector_groups]
 
 
@@ -8075,6 +8155,8 @@ def _integration_capability_update(
     mcp_snapshot: Callable[[], MCPRouteSnapshot | None],
     connector_snapshot: Callable[[], ConnectorRouteSnapshot | None],
     declared: SessionClientTools | None = None,
+    route_ceiling: Mapping[str, Literal["allow", "ask", "deny"]] | None = None,
+    root_only_routes: frozenset[str] = frozenset(),
 ) -> Callable[[RustHarnessCapabilitySet], RustHarnessCapabilitySet]:
     """The update landing one dimension's snapshot beside the other's.
 
@@ -8084,14 +8166,19 @@ def _integration_capability_update(
     previous snapshot, and the one landing last would put it back. The groups a
     Session API client declared (``declared``), read then too, replace any
     group of the same name: an MCP or connector group that lands under a
-    declared name is left out, with a notice.
+    declared name is left out, with a notice. ``route_ceiling`` cuts the
+    snapshot groups to the routes a declared inheriting child may take.
     """
 
     def update(live: RustHarnessCapabilitySet) -> RustHarnessCapabilitySet:
         mcp = mcp_snapshot()
         connector = connector_snapshot()
         groups = _integration_tool_groups(
-            base, mcp_snapshot=mcp, connector_snapshot=connector
+            base,
+            mcp_snapshot=mcp,
+            connector_snapshot=connector,
+            route_ceiling=route_ceiling,
+            root_only_routes=root_only_routes,
         )
         if declared is not None:
             declared.notice_integration_clashes(
@@ -8142,6 +8229,32 @@ def _root_only_tool_routes(groups: Mapping[str, _ProvidedToolGroup]) -> frozense
         for group_name, group in groups.items()
         for tool_name in group.root_only
     )
+
+
+def _within_inherited_routes(
+    groups: Sequence[RustToolGroupDefinition],
+    ceiling: Mapping[str, Literal["allow", "ask", "deny"]],
+    root_only: frozenset[str],
+) -> tuple[RustToolGroupDefinition, ...]:
+    """``groups`` cut to the routes that are neither root-only nor ceiling-denied.
+
+    A ``group.tool`` route absent from ``ceiling`` is denied, exactly as a
+    route absent from a declared profile's ``provided_tool_ceiling`` is. A
+    group left with no tool is dropped.
+    """
+    kept: list[RustToolGroupDefinition] = []
+    for group in groups:
+        tools = [
+            tool
+            for tool in group.tools
+            if (route := f"{group.name}.{tool.name}") not in root_only
+            and ceiling.get(route, "deny") != "deny"
+        ]
+        if len(tools) == len(group.tools):
+            kept.append(group)
+        elif tools:
+            kept.append(group.model_copy(update={"tools": tools}, deep=True))
+    return tuple(kept)
 
 
 def _tools_left_out_notice(signal: ToolsLeftOutSignal) -> JsonObject:

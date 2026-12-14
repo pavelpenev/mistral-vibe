@@ -153,37 +153,56 @@ def _user_disabled(
 def _group_names(
     servers: list[ResolvedMCPServerConfig], claimed: set[str]
 ) -> dict[str, str]:
+    return resolve_mcp_group_names([server.name for server in servers], claimed)
+
+
+def resolve_mcp_group_names(
+    server_names: list[str], claimed: set[str]
+) -> dict[str, str]:
+    """``_group_names`` over plain server names: the group name each server's
+    routes land under, collision-digest suffixed exactly as the Runtime names
+    them. The app server enumerates routes through this so a ceiling key
+    matches the group name a child actually sees.
+    """
+    names = sorted(set(server_names))
     candidates: dict[str, str] = {
-        server.name: f"mcp_{_normalize_segment(server.name)}" for server in servers
+        name: f"mcp_{_normalize_segment(name)}" for name in names
     }
     owners: dict[str, list[str]] = defaultdict(list)
     for raw, candidate in candidates.items():
         owners[candidate].append(raw)
     result: dict[str, str] = {}
     used = set(claimed)
-    for server in sorted(servers, key=lambda item: item.name):
-        candidate = candidates[server.name]
+    for name in names:
+        candidate = candidates[name]
         if (
             candidate not in claimed
             and len(owners[candidate]) == 1
             and candidate not in used
         ):
-            result[server.name] = candidate
+            result[name] = candidate
             used.add(candidate)
             continue
-        digest = hashlib.sha256(
-            b"configured\0" + server.name.encode("utf-8")
-        ).hexdigest()
+        digest = hashlib.sha256(b"configured\0" + name.encode("utf-8")).hexdigest()
         suffixed = _unique_digest_name(candidate, digest, used | claimed)
-        result[server.name] = suffixed
+        result[name] = suffixed
         used.add(suffixed)
     return result
 
 
 def _tool_names(descriptors: tuple[MCPRemoteToolDescriptor, ...]) -> dict[str, str]:
-    raw_names = sorted({descriptor.remote_name for descriptor in descriptors})
+    return resolve_mcp_tool_names([
+        descriptor.remote_name for descriptor in descriptors
+    ])
+
+
+def resolve_mcp_tool_names(raw_names: list[str]) -> dict[str, str]:
+    """``_tool_names`` over plain remote tool names: the programmatic name each
+    of a server's tools lands under, collision-digest suffixed exactly as the
+    Runtime names them.
+    """
     return _resolve_normalized_names(
-        raw_names,
+        sorted(set(raw_names)),
         normalize=_normalize_identifier,
         digest=lambda raw: hashlib.sha256(raw.encode("utf-8")).hexdigest(),
     )

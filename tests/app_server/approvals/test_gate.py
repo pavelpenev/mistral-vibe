@@ -40,6 +40,11 @@ from vibe.app_server.approvals.policy import (
     Settlement,
 )
 
+pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome
+from vibe.app_server._subagent_permissions import within_ceiling
+
 ROOT = "root-session"
 COMMAND_PERMISSION: Mapping[str, JsonValue] = {
     "scope": "command_pattern",
@@ -780,6 +785,112 @@ async def test_a_subagent_profile_can_refuse_a_tool_the_session_allows() -> None
         (callback, str(output["decision"]))
         for _, callback, output in harness.transport.answers
     ) == [("callback-1", "deny"), ("callback-2", "allow")]
+
+
+async def _allow_all(builtin: str, arguments: Mapping[str, Any]) -> PermissionOutcome:
+    return PermissionOutcome(decision="allow")
+
+
+@dataclass
+class CeilingRules(FakeRules):
+    """Rules whose named profiles answer through ``within_ceiling``, as the
+    Session API path wires a declared agent type's resolver.
+    """
+
+    resolvers: dict[str, Any] = field(default_factory=dict)
+
+    async def decide(
+        self, route: str, arguments: Mapping[str, JsonValue], *, profile: str | None
+    ) -> RuleAnswer:
+        resolver = self.resolvers.get(profile) if profile is not None else None
+        if resolver is not None:
+            outcome = await resolver(route, dict(arguments))
+            return RuleAnswer(
+                outcome.decision,
+                reason=outcome.reason,
+                required_permissions=tuple(outcome.required_permissions),
+            )
+        return await super().decide(route, arguments, profile=profile)
+
+
+@pytest.mark.asyncio
+async def test_an_inheriting_profile_refuses_a_session_allowed_route_at_the_gate() -> (
+    None
+):
+    """*Prepare*: The session allows the provided route ``kb.lookup``; one
+    inheriting profile's provided ceiling denies it, another's omits it.
+    *Do*: Both subagents and the root call ``kb.lookup``.
+    *Assert*: Both subagent calls are refused at the gate with the ceiling's
+    reason; the root's runs.
+    """
+    harness = Harness()
+    harness.rules = CeilingRules(
+        answers={("kb.lookup", None): RuleAnswer("allow")},
+        resolvers={
+            "denier": within_ceiling(
+                "denier", {}, _allow_all, provided_ceiling={"kb.lookup": "deny"}
+            ),
+            "omitter": within_ceiling(
+                "omitter", {}, _allow_all, provided_ceiling={"tools.read": "allow"}
+            ),
+        },
+    )
+    harness.transport.profiles["child-1"] = "denier"
+    harness.transport.profiles["child-2"] = "omitter"
+
+    await settle(
+        harness.gate(),
+        approval(
+            "kb.lookup", number=1, session_id="child-1", arguments={}, builtin=False
+        ),
+        approval(
+            "kb.lookup", number=2, session_id="child-2", arguments={}, builtin=False
+        ),
+        approval("kb.lookup", number=3, arguments={}, builtin=False),
+    )
+
+    answers = {callback: output for _, callback, output in harness.transport.answers}
+    assert str(answers["callback-1"]["decision"]) == "deny"
+    assert str(answers["callback-2"]["decision"]) == "deny"
+    assert answers["callback-1"]["reason"] == (
+        "Tool 'kb.lookup' is not available to agent 'denier'"
+    )
+    assert answers["callback-2"]["reason"] == (
+        "Tool 'kb.lookup' is not available to agent 'omitter'"
+    )
+    assert str(answers["callback-3"]["decision"]) == "allow"
+    assert harness.prompts.shown == []
+
+
+@pytest.mark.asyncio
+async def test_a_non_inheriting_profile_leaves_provided_routes_to_the_session() -> None:
+    """*Prepare*: The same session-allowed route, but the profile does not
+    inherit session tools, so its resolver carries no provided ceiling.
+    *Do*: The subagent calls ``kb.lookup``.
+    *Assert*: The call is answered by the profile's own rules, as before: not
+    refused by a ceiling it never got.
+    """
+    harness = Harness()
+    harness.rules = CeilingRules(
+        answers={("kb.lookup", None): RuleAnswer("allow")},
+        resolvers={"plain": within_ceiling("plain", {}, _allow_all)},
+    )
+    harness.transport.profiles["child-1"] = "plain"
+
+    await settle(
+        harness.gate(),
+        approval(
+            "kb.lookup", number=1, session_id="child-1", arguments={}, builtin=False
+        ),
+    )
+
+    [(session_id, callback, output)] = harness.transport.answers
+    assert (session_id, callback, str(output["decision"])) == (
+        "child-1",
+        "callback-1",
+        "allow",
+    )
+    assert harness.prompts.shown == []
 
 
 @pytest.mark.asyncio

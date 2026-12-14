@@ -23,7 +23,11 @@ pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
 from mistralai_vibe_local_harness.session_protocol import JsonObject
 from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome
-from vibe.app_server._subagent_permissions import SubagentPermissions, narrower
+from vibe.app_server._subagent_permissions import (
+    SubagentPermissions,
+    narrower,
+    within_ceiling,
+)
 from vibe.app_server._unified_permissions import (
     PermissionConfig,
     UnifiedPermissionResolver,
@@ -428,3 +432,108 @@ async def test_a_profile_that_asks_for_auto_approve_still_asks_under_an_ask_sess
     # Assert
     assert write.decision == "ask"
     assert command.decision == "ask"
+
+
+async def _allow_all(builtin: str, arguments: Mapping[str, Any]) -> PermissionOutcome:
+    return PermissionOutcome(decision="allow")
+
+
+@pytest.mark.asyncio
+async def test_an_inheriting_ceiling_refuses_a_route_it_denies_or_omits() -> None:
+    """*Prepare*: A resolver that allows everything, under a provided ceiling
+    that allows ``kb.lookup`` and denies ``tools.read``.
+    *Do*: Resolve a route the ceiling allows, one it denies and one it omits.
+    *Assert*: The first reaches the resolver; the other two are refused, the
+    omitted one as much as the denied one.
+    """
+    # Prepare
+    resolve = within_ceiling(
+        "worker",
+        {},
+        _allow_all,
+        provided_ceiling={"kb.lookup": "allow", "tools.read": "deny"},
+    )
+
+    # Do
+    allowed = await resolve("kb.lookup", {})
+    denied = await resolve("tools.read", {})
+    omitted = await resolve("search.grep", {})
+
+    # Assert
+    assert allowed.decision == "allow"
+    assert (denied.decision, denied.reason) == (
+        "deny",
+        "Tool 'tools.read' is not available to agent 'worker'",
+    )
+    assert (omitted.decision, omitted.reason) == (
+        "deny",
+        "Tool 'search.grep' is not available to agent 'worker'",
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_inheriting_ceiling_leaves_builtin_names_to_the_tool_ceiling() -> None:
+    """*Prepare*: A provided ceiling that names no builtin, and a tool ceiling.
+    *Do*: Resolve a builtin the tool ceiling denies and one it allows.
+    *Assert*: The builtin routes are judged by the tool ceiling alone, as
+    before: the provided ceiling neither denies nor grants them.
+    """
+    # Prepare
+    resolve = within_ceiling(
+        "worker",
+        {"file_system.bash": "deny"},
+        _allow_all,
+        provided_ceiling={"kb.lookup": "allow"},
+    )
+
+    # Do
+    denied = await resolve("file_system.bash", {"command": "ls"})
+    allowed = await resolve("file_system.read_file", {"path": "/tmp/x"})
+
+    # Assert
+    assert (denied.decision, denied.reason) == (
+        "deny",
+        "Tool 'file_system.bash' is not available to agent 'worker'",
+    )
+    assert allowed.decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_a_non_inheriting_profile_has_no_provided_ceiling_to_enforce() -> None:
+    """*Prepare*: The same allowing resolver, with ``provided_ceiling=None``
+    (the default), as a non-inheriting profile's wiring passes it.
+    *Do*: Resolve a provided route no ceiling names, and a builtin the tool
+    ceiling denies.
+    *Assert*: The route reaches the resolver unchanged, and the builtin is
+    still refused by the tool ceiling: only the provided half stays inert.
+    """
+    # Prepare
+    resolve = within_ceiling("plain", {"file_system.bash": "deny"}, _allow_all)
+
+    # Do
+    route = await resolve("search.grep", {})
+    builtin = await resolve("file_system.bash", {"command": "ls"})
+
+    # Assert
+    assert route.decision == "allow"
+    assert builtin.decision == "deny"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_provided_ceiling_denies_every_route() -> None:
+    """*Prepare*: An inheriting profile whose session offered no routes: its
+    provided ceiling is empty.
+    *Do*: Resolve any provided route.
+    *Assert*: It is refused: absent from the ceiling means denied.
+    """
+    # Prepare
+    resolve = within_ceiling("worker", {}, _allow_all, provided_ceiling={})
+
+    # Do
+    outcome = await resolve("kb.lookup", {})
+
+    # Assert
+    assert (outcome.decision, outcome.reason) == (
+        "deny",
+        "Tool 'kb.lookup' is not available to agent 'worker'",
+    )

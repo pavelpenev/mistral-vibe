@@ -400,6 +400,45 @@ async def test_a_subagent_cannot_call_a_root_only_tool() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_inheriting_child_is_still_refused_a_root_only_tool() -> None:
+    """*Prepare*: App server tools where ``vibe.update_goal`` is root-only.
+    *Do*: Run it for a child session that inherits the session's tools.
+    *Assert*: The call is refused at call time, without running: only the main
+    agent can call a root-only route, inheriting or not.
+    """
+    # Prepare
+    ran: list[str] = []
+
+    def factory(session_id: str):
+        async def run(call: ToolCall) -> ToolOutcome:
+            ran.append(session_id)
+            return ToolSucceeded(text="ok")
+
+        return run
+
+    tools = AppServerTools(
+        runners={"vibe": factory}, root_only=frozenset({"vibe.update_goal"})
+    )
+    run = tools.session_runner(ROOT)
+    call = ToolCall(
+        invocation_id="i",
+        tool_call_id="c",
+        turn_id="t",
+        group="vibe",
+        tool="update_goal",
+    )
+
+    # Do
+    outcome = await run(CHILD, call)
+
+    # Assert
+    assert isinstance(outcome, ToolFailed)
+    assert outcome.code == "tool_failed"
+    assert outcome.message == "Only the main agent can call vibe.update_goal"
+    assert ran == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("turn_id", "arguments"),
     [("turn-1", ["not", "an", "object"]), (None, {"action": "read"})],

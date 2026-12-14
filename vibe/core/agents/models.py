@@ -195,7 +195,9 @@ def _declared_active_model(overrides: Mapping[str, Any]) -> str | None:
 
 
 # What an agent may set: what it is, never what runs without asking, which
-# belongs to the approval policy, nor org-level lists.
+# belongs to the approval policy, nor org-level lists. ``inherit_session_tools``
+# is an agent-file-only key: not a VibeConfigSchema field, so it is validated
+# when consumed, not by the config schema.
 _AGENT_KEYS = frozenset({
     "active_model",
     "models",
@@ -211,6 +213,7 @@ _AGENT_KEYS = frozenset({
     "skill_paths",
     "system_prompt_id",
     "system_prompt_behavior",
+    "inherit_session_tools",
     "tools",
 })
 _NOT_CONFIG_KEYS = frozenset({"safety", "approval_policy"})

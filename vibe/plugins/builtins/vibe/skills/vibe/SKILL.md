@@ -1333,7 +1333,8 @@ agent is: `instructions`, `display_name`, `description`, its model
 (`active_model`, `thinking`, `models`, `providers`, `allowed_models`,
 `compaction_model`, `vision_model`, `auto_compact_threshold`), `enabled_tools`/`disabled_tools`,
 skills (`enabled_skills`, `disabled_skills`, `skill_paths`), `system_prompt_id`
-and `system_prompt_behavior`, and per tool the shell timeouts
+and `system_prompt_behavior`, `inherit_session_tools` (see Subagents), and per
+tool the shell timeouts
 (`default_timeout`, `max_timeout_seconds`) and a `permission` of `ask` or
 `never`. Any other setting (`safety`, `approval_policy`,
 `bypass_tool_permissions`, `permission = "always"`, `allowlist`, `denylist`,
@@ -1366,6 +1367,21 @@ the session's tools. Approvals given to a subagent's prompts apply to the whole
 session. Under `--auto-approve`, a subagent's calls run without consulting
 allowlists or denylists, like the main agent's; a tool its profile sets to
 `never` stays refused.
+A subagent can also inherit the session's non-builtin tool routes — MCP
+servers, connectors, client-declared groups, and provided groups such as
+`vibe.web_search` — with `inherit_session_tools` in its agent file. An agent
+in `~/.vibe/agents/` inherits by default; one in a project's `.vibe/agents/`,
+a plugin, or an `agent_paths` directory does not. Either way the key overrides
+the default in both directions: `= true` opts in, `= false` opts out. Over the
+inherited `group.tool` routes, the profile's `enabled_tools`/`disabled_tools`
+globs and `tools.<route>.permission` (only `ask` or `never`) narrow only —
+they never grant a route past the session's own permission. The root-only
+routes (`vibe.*` goals, `move_to_project`, the `set_pr_auto_*` tools,
+`ui.ask_user_question`) are never inherited. An MCP server bound after the
+subagent was spawned is not in its inherited set and stays denied until the
+session rebinds. Declared subagents never restore plugins: they spawn with an
+empty plugin list.
+
 The model sees the name and `description` of `explore` and of each custom
 subagent from `~/.vibe/agents/` or `.vibe/agents/` in its system prompt, and can
 list every subagent, plugin ones included, with `agents.list_configs`. A precise

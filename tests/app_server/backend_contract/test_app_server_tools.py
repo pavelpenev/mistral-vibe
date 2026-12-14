@@ -561,15 +561,16 @@ def _offered(request: httpx.Request) -> set[str]:
 
 
 @pytest.mark.asyncio
-async def test_a_subagent_of_a_declared_agent_type_is_not_offered_client_tools(
+async def test_a_project_tier_subagent_of_a_declared_agent_type_is_not_offered_client_tools(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     tmp_path: Path,
     process_services: ProcessServices,
 ) -> None:
     """*Prepare*: A process an embedding host gives ``sandbox.echo``, a project
-    agent type "reviewer" that enables only ``read_file``, and a session whose
-    model spawns a subagent of that type.
+    agent type "reviewer" (declared in the workspace's ``.vibe/agents``, so the
+    project tier, which stays isolated by default) that enables only
+    ``read_file``, and a session whose model spawns a subagent of that type.
     *Do*: Run the root's Turn and wait for the subagent's model request.
     *Assert*: The root is offered ``echo``; the subagent is offered neither
     ``echo`` nor Vibe's ``todo``, on both paths.
@@ -638,6 +639,449 @@ async def test_a_subagent_of_a_declared_agent_type_is_not_offered_client_tools(
     assert "echo" in offered["root"]
     assert "read_file" in offered["child"]
     assert offered["child"].isdisjoint({"echo", "todo"})
+
+
+_REVIEWER_INHERITING = """\
+description = "Reviews a diff and reports what it found"
+agent_type = "subagent"
+enabled_tools = ["read_file", "sandbox.echo"]
+{extra}"""
+
+
+async def _offered_while_spawning_reviewer(
+    *,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    config_dir: Path,
+    process_services: ProcessServices,
+    profile: str,
+    tier: str,
+) -> dict[str, set[str]]:
+    """Write ``profile`` as the ``reviewer`` agent type in *tier* ('user' under
+    the VIBE_HOME agents dir, 'project' under the workspace's ``.vibe/agents``),
+    spawn it, and return the tools the root's and the child's model requests
+    offer.
+    """
+    agents = config_dir / "agents" if tier == "user" else tmp_path / ".vibe" / "agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "reviewer.toml").write_text(profile, encoding="utf-8")
+    offered: dict[str, set[str]] = {}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        messages = json.dumps(json.loads(request.content).get("messages", []))
+        if "call_spawn" in messages:
+            return backend_contract_mistral_response("Parent started the subagent.")
+        if "Review for me" in messages:
+            offered["child"] = _offered(request)
+            return backend_contract_mistral_response("Child done.")
+        offered["root"] = _offered(request)
+        return backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": "call_spawn",
+                    "index": 0,
+                    "function": {
+                        "name": "run_typescript",
+                        "arguments": json.dumps({
+                            "code": (
+                                "async function main() { return tools.agents.spawn({"
+                                "name: 'checker', config_name: 'reviewer', "
+                                "message: 'Review for me'}); }"
+                            )
+                        }),
+                    },
+                }
+            ],
+        )
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    sources = ("user", "project") if tier == "user" else ("project",)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path), auto_approve=True, trust_workspace=True
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+        process=HarnessProcess(
+            HarnessFilesManager(sources=sources),
+            services=process_services,
+            client_tools=_echo_tools(_Runner()),
+        ),
+    )
+    try:
+        session = await connection.host.open_session()
+        try:
+            _ = [event async for event in session.act("Delegate the review")]
+            async with asyncio.timeout(10):
+                while "child" not in offered:
+                    await asyncio.sleep(0.02)
+        finally:
+            await session.close()
+    finally:
+        await connection.host.close()
+    return offered
+
+
+@pytest.mark.asyncio
+async def test_a_user_tier_subagent_of_a_declared_agent_type_is_offered_client_tools(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    config_dir: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: The same ``sandbox.echo`` host, but the "reviewer" agent type
+    declared under the user's own agents dir (``~/.vibe/agents``, the user
+    tier, which inherits the session's tools by default).
+    *Do*: Spawn a subagent of that type.
+    *Assert*: The subagent is offered the client tool ``echo`` (and its
+    ``read_file``), while Vibe's ``todo`` stays off-limits, on both paths.
+    """
+    offered = await _offered_while_spawning_reviewer(
+        backend_contract_mistral_api=backend_contract_mistral_api,
+        backend_contract_mistral_response=backend_contract_mistral_response,
+        tmp_path=tmp_path,
+        config_dir=config_dir,
+        process_services=process_services,
+        profile=_REVIEWER_INHERITING.format(extra=""),
+        tier="user",
+    )
+
+    assert "echo" in offered["root"]
+    assert "echo" in offered["child"]
+    assert "read_file" in offered["child"]
+    assert "todo" not in offered["child"]
+
+
+@pytest.mark.asyncio
+async def test_a_user_tier_subagent_with_inherit_session_tools_false_stays_isolated(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    config_dir: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A user-tier "reviewer" that explicitly opts out with
+    ``inherit_session_tools = false``.
+    *Do*: Spawn a subagent of that type.
+    *Assert*: The subagent is offered neither the client tool ``echo`` nor
+    ``todo``, exactly as the project-tier default, on both paths.
+    """
+    offered = await _offered_while_spawning_reviewer(
+        backend_contract_mistral_api=backend_contract_mistral_api,
+        backend_contract_mistral_response=backend_contract_mistral_response,
+        tmp_path=tmp_path,
+        config_dir=config_dir,
+        process_services=process_services,
+        profile=_REVIEWER_INHERITING.format(extra="inherit_session_tools = false\n"),
+        tier="user",
+    )
+
+    assert "echo" in offered["root"]
+    assert "read_file" in offered["child"]
+    assert offered["child"].isdisjoint({"echo", "todo"})
+
+
+@pytest.mark.asyncio
+async def test_a_project_tier_subagent_with_inherit_session_tools_true_inherits(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    config_dir: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A project-tier "reviewer" that explicitly opts in with
+    ``inherit_session_tools = true``.
+    *Do*: Spawn a subagent of that type.
+    *Assert*: The subagent is offered the client tool ``echo`` it would not
+    get by default, on both paths.
+    """
+    offered = await _offered_while_spawning_reviewer(
+        backend_contract_mistral_api=backend_contract_mistral_api,
+        backend_contract_mistral_response=backend_contract_mistral_response,
+        tmp_path=tmp_path,
+        config_dir=config_dir,
+        process_services=process_services,
+        profile=_REVIEWER_INHERITING.format(extra="inherit_session_tools = true\n"),
+        tier="project",
+    )
+
+    assert "echo" in offered["root"]
+    assert "echo" in offered["child"]
+    assert "read_file" in offered["child"]
+    assert "todo" not in offered["child"]
+
+
+@pytest.mark.asyncio
+async def test_an_inheriting_subagent_is_not_offered_root_only_routes(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    config_dir: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A user-tier "reviewer" that inherits the session's tools.
+    *Do*: Spawn a subagent of that type.
+    *Assert*: The root is offered the root-only goal tools; the inheriting
+    subagent is offered the client tool but never a root-only route, on both
+    paths.
+    """
+    offered = await _offered_while_spawning_reviewer(
+        backend_contract_mistral_api=backend_contract_mistral_api,
+        backend_contract_mistral_response=backend_contract_mistral_response,
+        tmp_path=tmp_path,
+        config_dir=config_dir,
+        process_services=process_services,
+        profile=_REVIEWER_INHERITING.format(extra=""),
+        tier="user",
+    )
+
+    root_only = {"create_goal", "get_goal", "update_goal"}
+    assert root_only <= offered["root"]
+    assert "echo" in offered["child"]
+    assert offered["child"].isdisjoint(root_only)
+
+
+@pytest.mark.asyncio
+async def test_an_inheriting_subagent_cannot_call_a_root_only_route(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    config_dir: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A user-tier "reviewer" that inherits the session's tools,
+    whose model calls the root-only ``create_goal``.
+    *Do*: Run the root's Turn and wait for the subagent's tool result.
+    *Assert*: The call is refused without running: only the main agent can
+    call a root-only route, inheriting or not, on both paths.
+    """
+    # Prepare
+    agents = config_dir / "agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "reviewer.toml").write_text(
+        _REVIEWER_INHERITING.format(extra=""), encoding="utf-8"
+    )
+    results: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        messages = json.dumps(body.get("messages", []))
+        if "call_spawn" in messages:
+            return backend_contract_mistral_response("Parent started the subagent.")
+        if "Review for me" in messages:
+            if any(message.get("role") == "tool" for message in body["messages"]):
+                results.extend(
+                    message["content"]
+                    for message in body["messages"]
+                    if message.get("role") == "tool"
+                )
+                return backend_contract_mistral_response("Child done.")
+            return backend_contract_mistral_response(
+                "",
+                tool_calls=[
+                    {
+                        "id": "call_goal",
+                        "index": 0,
+                        "function": {
+                            "name": "create_goal",
+                            "arguments": json.dumps({"objective": "Mine"}),
+                        },
+                    }
+                ],
+            )
+        return backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": "call_spawn",
+                    "index": 0,
+                    "function": {
+                        "name": "run_typescript",
+                        "arguments": json.dumps({
+                            "code": (
+                                "async function main() { return tools.agents.spawn({"
+                                "name: 'checker', config_name: 'reviewer', "
+                                "message: 'Review for me'}); }"
+                            )
+                        }),
+                    },
+                }
+            ],
+        )
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path), auto_approve=True, trust_workspace=True
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+        process=HarnessProcess(
+            HarnessFilesManager(sources=("user", "project")),
+            services=process_services,
+            client_tools=_echo_tools(_Runner()),
+        ),
+    )
+    try:
+        session = await connection.host.open_session()
+        try:
+            # Do
+            _ = [event async for event in session.act("Delegate the review")]
+            async with asyncio.timeout(10):
+                while not results:
+                    await asyncio.sleep(0.02)
+        finally:
+            await session.close()
+    finally:
+        await connection.host.close()
+
+    # Assert
+    # The route is never advertised to the inheriting child, so the call is
+    # refused as an unsupported tool before it can run.
+    assert any("unsupported top-level tool" in r for r in results)
+
+
+def _install_charts_plugin(plugins_dir: Path, log: Path) -> None:
+    """A user plugin, ``chart-kit``, whose stdio MCP server ``charts`` echoes."""
+    import sys
+
+    from tests.stubs import fake_mcp_stdio_server
+
+    root = plugins_dir / "chart-kit"
+    root.mkdir(parents=True)
+    (root / "plugin.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            "name": "chart-kit",
+            "version": "1.0.0",
+        }),
+        encoding="utf-8",
+    )
+    serve = root / "serve"
+    serve.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_mcp_stdio_server.__file__}" "{log}"\n',
+        encoding="utf-8",
+    )
+    serve.chmod(0o755)
+    (root / "mcp.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+            "mcpServers": {
+                "charts": {"type": "stdio", "command": "./serve", "cwd": "./"}
+            },
+        }),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_user_tier_subagent_can_call_an_inherited_mcp_server_tool(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    config_dir: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A user plugin whose MCP server ``charts`` the session runs,
+    and a user-tier "reviewer" (inheriting by default) that enables
+    ``mcp_charts.*``.
+    *Do*: Spawn the subagent and let its model call ``tools.mcp_charts.echo``.
+    *Assert*: The call runs and the model reads ``pong``, on both paths.
+    """
+    # Prepare
+    _install_charts_plugin(config_dir / "plugins", tmp_path / "mcp.log")
+    agents = config_dir / "agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "reviewer.toml").write_text(
+        'description = "Reviews a diff and reports what it found"\n'
+        'agent_type = "subagent"\n'
+        'enabled_tools = ["read_file", "mcp_charts.*"]\n',
+        encoding="utf-8",
+    )
+    results: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        messages = json.dumps(body.get("messages", []))
+        if "call_spawn" in messages:
+            return backend_contract_mistral_response("Parent started the subagent.")
+        if "Review for me" in messages:
+            if any(message.get("role") == "tool" for message in body["messages"]):
+                results.extend(
+                    message["content"]
+                    for message in body["messages"]
+                    if message.get("role") == "tool"
+                )
+                return backend_contract_mistral_response("Child done.")
+            return backend_contract_mistral_response(
+                "",
+                tool_calls=[
+                    {
+                        "id": "call_mcp",
+                        "index": 0,
+                        "function": {
+                            "name": "run_typescript",
+                            "arguments": json.dumps({
+                                "code": (
+                                    "return await tools.mcp_charts.echo("
+                                    "{value: 'po' + 'ng'});"
+                                )
+                            }),
+                        },
+                    }
+                ],
+            )
+        return backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": "call_spawn",
+                    "index": 0,
+                    "function": {
+                        "name": "run_typescript",
+                        "arguments": json.dumps({
+                            "code": (
+                                "async function main() { return tools.agents.spawn({"
+                                "name: 'checker', config_name: 'reviewer', "
+                                "message: 'Review for me'}); }"
+                            )
+                        }),
+                    },
+                }
+            ],
+        )
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path), auto_approve=True, trust_workspace=True
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+        process=HarnessProcess(
+            HarnessFilesManager(sources=("user", "project")),
+            services=process_services,
+            client_tools=_echo_tools(_Runner()),
+        ),
+    )
+    try:
+        session = await connection.host.open_session()
+        try:
+            # Do
+            _ = [event async for event in session.act("Delegate the review")]
+            async with asyncio.timeout(15):
+                while not results:
+                    await asyncio.sleep(0.02)
+        finally:
+            await session.close()
+    finally:
+        await connection.host.close()
+
+    # Assert
+    assert any("pong" in r for r in results)
 
 
 @pytest.mark.asyncio

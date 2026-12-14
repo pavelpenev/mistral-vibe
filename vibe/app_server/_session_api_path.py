@@ -5179,14 +5179,20 @@ def _profile_resolvers(
 ) -> dict[str, PermissionResolver]:
     """The resolver each declared agent type's subagents' calls go through, as
     on a local Session: its profile's rules within the Session's, and nothing
-    its tool ceiling denies.
+    its tool ceiling denies — nor, for an inheriting profile, any provided
+    ``group.tool`` route its provided-tool ceiling denies or omits.
     """
     from vibe.app_server._subagent_permissions import within_ceiling
 
     resolvers = declared.agent_permission_resolvers
     return {
         profile.agent_type: within_ceiling(
-            profile.agent_type, profile.tool_ceiling, resolver
+            profile.agent_type,
+            profile.tool_ceiling,
+            resolver,
+            provided_ceiling=(
+                profile.provided_tool_ceiling if profile.inherit_session_tools else None
+            ),
         )
         for profile in declared.agent_profiles
         if (resolver := resolvers.get(profile.agent_type)) is not None
