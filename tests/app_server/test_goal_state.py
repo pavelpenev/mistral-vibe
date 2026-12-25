@@ -432,7 +432,13 @@ def test_the_model_can_end_an_active_goal(status: str, expected: GoalStatus) -> 
     current = _goal()
 
     # Do
-    updated = apply_model_status(current, status, now_ms=_NOW)  # type: ignore[arg-type]
+    updated = apply_model_status(
+        current,
+        status,  # type: ignore[arg-type]
+        now_ms=_NOW,
+        agent_resumes_used=0,
+        max_agent_resumes=0,
+    )
 
     # Assert
     assert updated.status is expected
@@ -443,7 +449,13 @@ def test_the_model_can_end_an_active_goal(status: str, expected: GoalStatus) -> 
 def test_the_model_cannot_move_a_goal_the_user_stopped() -> None:
     # Do / Assert
     with pytest.raises(GoalError) as error:
-        apply_model_status(_goal(GoalStatus.PAUSED), "complete", now_ms=_NOW)
+        apply_model_status(
+            _goal(GoalStatus.PAUSED),
+            "complete",
+            now_ms=_NOW,
+            agent_resumes_used=0,
+            max_agent_resumes=0,
+        )
     assert error.value.kind == "conflict"
     # Every client has its own resume control: the CLI's /goal resume, a
     # button in Vibe Desktop. The model asks for the action, not a command.
@@ -530,7 +542,9 @@ def test_the_model_can_complete_a_goal_its_budget_stopped_mid_turn() -> None:
     current = _goal(GoalStatus.BUDGET_LIMITED)
 
     # Do
-    updated = apply_model_status(current, "complete", now_ms=_NOW)
+    updated = apply_model_status(
+        current, "complete", now_ms=_NOW, agent_resumes_used=0, max_agent_resumes=0
+    )
 
     # Assert
     assert updated.status is GoalStatus.COMPLETE
@@ -544,7 +558,141 @@ def test_a_budget_stopped_goal_cannot_be_blocked_or_paused_by_the_model() -> Non
     # Do / Assert
     for status in ("blocked", "paused"):
         with pytest.raises(GoalError):
-            apply_model_status(current, status, now_ms=_NOW)  # type: ignore[arg-type]
+            apply_model_status(
+                current,
+                status,  # type: ignore[arg-type]
+                now_ms=_NOW,
+                agent_resumes_used=0,
+                max_agent_resumes=0,
+            )
+
+
+def test_setting_an_active_goal_active_again_is_a_no_op() -> None:
+    # Prepare
+    current = _goal()
+
+    # Do
+    updated = apply_model_status(
+        current, "active", now_ms=_NOW, agent_resumes_used=0, max_agent_resumes=3
+    )
+
+    # Assert
+    assert updated is current
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        GoalStatusReason.MODEL,
+        GoalStatusReason.NO_PROGRESS,
+        GoalStatusReason.TOOL_FAILURES,
+        GoalStatusReason.TURN_FAILED,
+    ],
+)
+def test_the_model_can_resume_its_own_block_within_the_allowance(
+    reason: GoalStatusReason,
+) -> None:
+    # Prepare
+    current = _goal(GoalStatus.BLOCKED).model_copy(update={"status_reason": reason})
+
+    # Do
+    resumed = apply_model_status(
+        current, "active", now_ms=_NOW, agent_resumes_used=1, max_agent_resumes=3
+    )
+
+    # Assert
+    assert resumed.status is GoalStatus.ACTIVE
+    # The resume banks no reason, so a notice does not carry "model".
+    assert resumed.status_reason is None
+    assert resumed.revision == current.revision + 1
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [GoalStatusReason.SUSPENDED, GoalStatusReason.INTERRUPTED, GoalStatusReason.MODEL],
+)
+def test_the_model_can_resume_its_own_non_user_pause_within_the_allowance(
+    reason: GoalStatusReason,
+) -> None:
+    # Prepare
+    current = _goal(GoalStatus.PAUSED).model_copy(update={"status_reason": reason})
+
+    # Do
+    resumed = apply_model_status(
+        current, "active", now_ms=_NOW, agent_resumes_used=1, max_agent_resumes=3
+    )
+
+    # Assert
+    assert resumed.status is GoalStatus.ACTIVE
+    assert resumed.status_reason is None
+
+
+@pytest.mark.parametrize(("used", "maximum"), [(3, 3), (5, 3), (0, 0)])
+def test_a_self_resume_is_rejected_once_the_allowance_is_spent(
+    used: int, maximum: int
+) -> None:
+    # Prepare
+    current = _goal(GoalStatus.BLOCKED)
+
+    # Do / Assert
+    with pytest.raises(GoalError) as error:
+        apply_model_status(
+            current,
+            "active",
+            now_ms=_NOW,
+            agent_resumes_used=used,
+            max_agent_resumes=maximum,
+        )
+    assert error.value.kind == "conflict"
+    assert "allowance" in str(error.value)
+    assert "Only the user can resume this goal now" in str(error.value)
+
+
+def test_the_model_cannot_resume_a_goal_the_user_paused() -> None:
+    # Prepare
+    current = _goal(GoalStatus.PAUSED).model_copy(
+        update={"status_reason": GoalStatusReason.USER}
+    )
+
+    # Do / Assert
+    with pytest.raises(GoalError) as error:
+        apply_model_status(
+            current, "active", now_ms=_NOW, agent_resumes_used=0, max_agent_resumes=3
+        )
+    # The user's own pause stays absolute, with the message every client's
+    # resume control expects.
+    assert "ask the user to resume the goal" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "status", [GoalStatus.COMPLETE, GoalStatus.BUDGET_LIMITED, GoalStatus.USAGE_LIMITED]
+)
+def test_the_model_cannot_resume_a_goal_whose_stop_belongs_to_the_user(
+    status: GoalStatus,
+) -> None:
+    # Prepare
+    current = _goal(status)
+
+    # Do / Assert
+    with pytest.raises(GoalError) as error:
+        apply_model_status(
+            current, "active", now_ms=_NOW, agent_resumes_used=0, max_agent_resumes=3
+        )
+    assert error.value.kind == "conflict"
+
+
+def test_a_self_resume_on_a_budget_reached_goal_lands_budget_limited() -> None:
+    # Prepare
+    current = _goal(GoalStatus.BLOCKED, tokens_used=500, token_budget=400)
+
+    # Do
+    resumed = apply_model_status(
+        current, "active", now_ms=_NOW, agent_resumes_used=0, max_agent_resumes=3
+    )
+
+    # Assert
+    assert resumed.status is GoalStatus.BUDGET_LIMITED
+    assert resumed.status_reason is None
 
 
 @pytest.mark.parametrize(

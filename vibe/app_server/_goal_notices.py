@@ -21,6 +21,7 @@ from vibe.app_server.models import (
 
 __all__ = [
     "GOAL_CONTINUATION_ID_PREFIX",
+    "GOAL_REVISIT_ID_PREFIX",
     "MODEL_GOAL_SET_ID_PREFIX",
     "GoalNotice",
     "change_notice",
@@ -32,6 +33,10 @@ __all__ = [
 
 # The id of a continuation's hidden message, and of its notice, starts so.
 GOAL_CONTINUATION_ID_PREFIX = "goal-continuation-"
+# The id of a block revisit's hidden message starts so. Internal only, no
+# protocol impact: a revisit records no notice of its own, so the prefix
+# never reaches the notice store's continuation handling.
+GOAL_REVISIT_ID_PREFIX = "goal-revisit-"
 # The id of the "set" notice of a goal the model created starts so: a rewind
 # goes back before the user's message that asked for it, not to the notice.
 MODEL_GOAL_SET_ID_PREFIX = "goal-notice-model-"
@@ -87,16 +92,25 @@ _MESSAGES: dict[GoalNoticeEvent, str] = {
 
 # Why a goal was blocked, after its title. A failed turn says it with the
 # turn's error instead (``with_turn_failure``, ``with_block_cause``).
+# JOINT-TEXT: placeholder wording, pending the stoppies-instructions review
+# named in the plan's handoff register — each text acknowledges that the
+# goal may resume itself within the self-resume allowance, beside the
+# /goal resume command the user can run.
 _BLOCK_REASONS: dict[GoalStatusReason, str] = {
     GoalStatusReason.NO_PROGRESS: (
         f"the last {STREAK_LIMIT} automatic turns ended without an answer or a "
-        "tool call. Run /goal resume to continue."
+        "tool call. Run /goal resume to continue, or let the goal resume "
+        "itself within its self-resume allowance."
     ),
     GoalStatusReason.TOOL_FAILURES: (
         f"every tool call failed in the last {STREAK_LIMIT} automatic turns. "
-        "Run /goal resume to try again."
+        "Run /goal resume to try again, or let the goal resume itself within "
+        "its self-resume allowance."
     ),
-    GoalStatusReason.MODEL: "the agent marked it blocked. Run /goal resume to continue.",
+    GoalStatusReason.MODEL: (
+        "the agent marked it blocked. Run /goal resume to continue, or let "
+        "the goal resume itself within its self-resume allowance."
+    ),
 }
 
 

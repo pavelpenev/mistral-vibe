@@ -1455,7 +1455,8 @@ Status transitions:
 
 - `paused`: the user paused it (`user`), interrupted a goal turn
   (`interrupted`), or reopened the session while it was active (`suspended`);
-  or the model paused it at the user's request (`model`).
+  or the model paused it (`model`) — whether at the user's request or on its
+  own initiative.
 - `blocked`: the model reported a blocker (`model`), three continuations in a
   row ended with no answer text and no tool call (`no_progress`), three
   continuations in a row had only failed tool calls (`tool_failures`), or a
@@ -1547,7 +1548,9 @@ its `turn/started` and `turn/completed` are otherwise ordinary.
 The model sees three tools on the root session only, never in subagents:
 `get_goal`, `create_goal` (only when the user asks for a goal; it fails while
 an unfinished goal exists) and `update_goal` (`complete`, `blocked`, or
-`paused` at the user's request; only an `active` goal moves). They never ask
+`paused` at the user's request or by the model itself; `active` to resume the
+goal itself after a block or a pause that is not the user's, within a bounded
+self-resume allowance; only an `active` goal moves otherwise). They never ask
 for approval. Their results count the goal's running turns, as
 `PublicSession.goal` does. `update_goal` with `complete` fails with a
 conflict when the calling turn started before the user's last objective edit:

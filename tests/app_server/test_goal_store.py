@@ -151,6 +151,58 @@ async def test_a_goal_an_older_build_stopped_mid_turn_names_its_token_budget(
 
 
 @pytest.mark.asyncio
+async def test_the_resume_allowance_round_trips_through_goal_json(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal whose accounting spent model self-resumes.
+    *Do*: Save and restore it in a new store.
+    *Assert*: The spent count persists.
+    """
+    # Prepare
+    goal = create_goal("Ship it", token_budget=None, max_budget=None, now_ms=1)
+    path = tmp_path / GOAL_FILENAME
+    await UnifiedGoalStore(path, persistent=lambda: True).replace(
+        goal, GoalAccounting(agent_resumes_used=2)
+    )
+    store = UnifiedGoalStore(path, persistent=lambda: True)
+
+    # Do
+    await store.restore()
+
+    # Assert
+    assert store.accounting.agent_resumes_used == 2
+    assert json.loads(path.read_text())["accounting"]["agent_resumes_used"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_goal_json_without_the_resume_count_loads_as_zero(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A ``goal.json`` an older build wrote, without the resume
+    count.
+    *Do*: Restore it.
+    *Assert*: The allowance fails open at zero spent.
+    """
+    # Prepare
+    goal = create_goal("Ship it", token_budget=None, max_budget=None, now_ms=1)
+    path = tmp_path / GOAL_FILENAME
+    path.write_text(
+        json.dumps({
+            "format": "vibe.goal/v1",
+            "goal": goal.model_dump(mode="json", by_alias=True),
+            "accounting": {"turns": {}, "charged_turn_ids": ["t-1"]},
+        })
+    )
+    store = UnifiedGoalStore(path, persistent=lambda: True)
+
+    # Do
+    await store.restore()
+
+    # Assert
+    assert store.accounting.agent_resumes_used == 0
+
+
+@pytest.mark.asyncio
 async def test_a_goal_saved_before_costs_restores_without_one(tmp_path: Path) -> None:
     """*Prepare*: A ``goal.json`` an older build wrote: no spend, no cost.
     *Do*: Restore it.

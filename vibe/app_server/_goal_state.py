@@ -34,7 +34,7 @@ __all__ = [
 
 MAX_OBJECTIVE_CHARS = 4000
 
-type ModelGoalStatus = Literal["complete", "blocked", "paused"]
+type ModelGoalStatus = Literal["complete", "blocked", "paused", "active"]
 type ErrorKind = Literal["invalid", "conflict"]
 
 
@@ -218,27 +218,94 @@ def apply_user_set(
 
 
 def apply_model_status(
-    current: PublicGoal, status: ModelGoalStatus, *, now_ms: int
+    current: PublicGoal,
+    status: ModelGoalStatus,
+    *,
+    now_ms: int,
+    agent_resumes_used: int,
+    max_agent_resumes: int,
 ) -> PublicGoal:
     """The goal after the model's ``update_goal``. Only an active goal moves.
 
     A goal the budget stopped mid-turn can still be completed: that turn is
-    the model's wrap-up, and the work it finishes must not be stranded.
+    the model's wrap-up, and the work it finishes must not be stranded. An
+    active goal may also resume itself from a stop the model or the engine
+    made, within the resume allowance; a pause the user asked for stays
+    absolute.
     """
+    if status == "active":
+        return _model_resume(
+            current,
+            now_ms=now_ms,
+            agent_resumes_used=agent_resumes_used,
+            max_agent_resumes=max_agent_resumes,
+        )
     wrapping_up = current.status is GoalStatus.BUDGET_LIMITED and status == "complete"
     if current.status is not GoalStatus.ACTIVE and not wrapping_up:
-        raise GoalError(
-            "conflict",
-            f"The goal is {current.status.value}, not active: only the user can "
-            "change it now. To continue working on it, ask the user to resume "
-            "the goal.",
-        )
+        raise _not_active(current)
     new_status = {
         "complete": GoalStatus.COMPLETE,
         "blocked": GoalStatus.BLOCKED,
         "paused": GoalStatus.PAUSED,
     }[status]
     return _with_status(current, new_status, GoalStatusReason.MODEL).model_copy(
+        update={"revision": current.revision + 1, "updated_at": now_ms}
+    )
+
+
+def _not_active(current: PublicGoal) -> GoalError:
+    """The rejection any model move of a goal the model cannot move raises."""
+    return GoalError(
+        "conflict",
+        f"The goal is {current.status.value}, not active: only the user can "
+        "change it now. To continue working on it, ask the user to resume "
+        "the goal.",
+    )
+
+
+def _model_resume(
+    current: PublicGoal, *, now_ms: int, agent_resumes_used: int, max_agent_resumes: int
+) -> PublicGoal:
+    """The goal after the model's self-resume, or the rejection why.
+
+    The guard matrix for ``status="active"``: an active goal is a no-op; a
+    blocked goal, or one paused for any reason but the user's own pause,
+    resumes within the allowance; a user pause and the complete, budget and
+    usage stops are rejected — those belong to the user. The resume spends
+    allowance and resets the no-progress/failure streaks like a user resume
+    does; the self-resume allowance bounds how often the model can do this.
+    """
+    if current.status is GoalStatus.ACTIVE:
+        return current
+    if current.status is GoalStatus.PAUSED and current.status_reason is (
+        GoalStatusReason.USER
+    ):
+        raise _not_active(current)
+    if current.status in {
+        GoalStatus.COMPLETE,
+        GoalStatus.BUDGET_LIMITED,
+        GoalStatus.USAGE_LIMITED,
+    }:
+        raise _not_active(current)
+    if max_agent_resumes <= 0 or agent_resumes_used >= max_agent_resumes:
+        # Wording is final per the t4p handoff.
+        raise GoalError(
+            "conflict",
+            "The model self-resume allowance for this goal is spent "
+            f"({agent_resumes_used} of {max_agent_resumes} used; a maximum of 0 "
+            "means self-resume is off). Only the user can resume this goal now. "
+            "Do not retry this call, and do not mark the goal complete or create "
+            "a replacement goal to reset the count — the allowance resets only "
+            "when the user resumes, replaces, or creates the goal. End your turn "
+            "with one message to the user that names the blocker, exactly what is "
+            "needed to lift it, and from whom.",
+        )
+    # Like the user's resume, a goal whose budget is already reached lands
+    # budget-limited again instead of active.
+    new_status = (
+        GoalStatus.BUDGET_LIMITED if budget_reached(current) else GoalStatus.ACTIVE
+    )
+    return _with_status(current, new_status, None).model_copy(
         update={"revision": current.revision + 1, "updated_at": now_ms}
     )
 

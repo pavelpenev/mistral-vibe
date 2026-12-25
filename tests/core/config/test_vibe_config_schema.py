@@ -313,6 +313,35 @@ def test_the_resident_session_cap_defaults_to_16_and_zero_turns_it_off() -> None
     )
 
 
+def test_goal_max_agent_resumes_defaults_to_3_and_zero_turns_it_off() -> None:
+    assert VibeConfigSchema().goal_max_agent_resumes == 3
+    assert VibeConfigSchema(goal_max_agent_resumes=0).goal_max_agent_resumes == 0
+    with pytest.raises(ValidationError):
+        VibeConfigSchema(goal_max_agent_resumes=-1)
+
+
+def test_goal_continuation_prompt_defaults_to_empty_and_accepts_custom_text() -> None:
+    assert VibeConfigSchema().goal_continuation_prompt == ""
+    custom = "Keep at {objective} (rev {revision}; {usage})"
+    assert (
+        VibeConfigSchema(goal_continuation_prompt=custom).goal_continuation_prompt
+        == custom
+    )
+    with pytest.raises(ValidationError):
+        VibeConfigSchema(goal_continuation_prompt=123)  # pyright: ignore[reportArgumentType]
+
+
+def test_goal_block_revisit_defaults_to_on_and_its_prompt_to_empty() -> None:
+    assert VibeConfigSchema().goal_block_revisit is True
+    assert VibeConfigSchema(goal_block_revisit=False).goal_block_revisit is False
+    assert VibeConfigSchema().goal_block_revisit_prompt == ""
+    custom = "Reconsider: {reason} ({remaining} left)"
+    assert (
+        VibeConfigSchema(goal_block_revisit_prompt=custom).goal_block_revisit_prompt
+        == custom
+    )
+
+
 def test_subagent_limits_default_to_32() -> None:
     config = VibeConfigSchema()
     assert config.max_subagents == 32

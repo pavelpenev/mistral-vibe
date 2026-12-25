@@ -87,6 +87,16 @@ __all__ = [
     "turn_wrote_text",
 ]
 
+# Block reasons that earn a revisit prompt: the model's own block and the
+# engine's streak blocks. TURN_FAILED is excluded (its cause is that the
+# next turn cannot start, so an injected turn would fail the same way), and
+# the user and budget stops are not the model's to override.
+_REVISIT_REASONS = frozenset({
+    GoalStatusReason.MODEL,
+    GoalStatusReason.NO_PROGRESS,
+    GoalStatusReason.TOOL_FAILURES,
+})
+
 
 def goal_path(session_dir: Path) -> Path:
     return session_dir / GOAL_FILENAME
@@ -149,12 +159,14 @@ class UnifiedGoalHost(GoalHost):
         require_session: Callable[[str], None],
         available: Callable[[], bool],
         max_token_budget: Callable[[], int | None],
+        max_agent_resumes: Callable[[], int],
         cost_budget_available: Callable[[], bool],
         changed: Callable[[GoalChange], None],
     ) -> None:
         self._require_session = require_session
         self._available = available
         self._max_token_budget = max_token_budget
+        self._max_agent_resumes = max_agent_resumes
         self._cost_budget_available = cost_budget_available
         self._changed = changed
 
@@ -166,6 +178,9 @@ class UnifiedGoalHost(GoalHost):
 
     def max_token_budget(self) -> int | None:
         return self._max_token_budget()
+
+    def max_agent_resumes(self) -> int:
+        return self._max_agent_resumes()
 
     def cost_budget_available(self) -> bool:
         return self._cost_budget_available()
@@ -185,6 +200,7 @@ class UnifiedSessionGoal:
         require_session: Callable[[str], None],
         available: Callable[[], bool],
         max_token_budget: Callable[[], int | None],
+        max_agent_resumes: Callable[[], int],
         cost_budget_available: Callable[[], bool],
         persistent: Callable[[], bool],
     ) -> None:
@@ -220,12 +236,31 @@ class UnifiedSessionGoal:
         self._model_created: str | None = None
         # The goal clients last received, to skip unchanged patches.
         self._published: PublicGoal | None = None
+        # Block-revisit machinery (C3): one queued request slot — overwrite is
+        # safe because injection re-validates — the in-memory per-process set
+        # of (goal_id, revision) pairs already claimed (never persisted), the
+        # lock claims run under, and the host's allowance callable, read per
+        # enqueue so /config applies.
+        self._pending_revisit: tuple[str, int, GoalStatusReason] | None = None
+        self._revisited: set[tuple[str, int]] = set()
+        self._revisit_lock = asyncio.Lock()
+        # Changes a turn's own tool call made that landed the goal ACTIVE,
+        # as (turn_id, goal_id, revision): the adapter's revisit tail tells
+        # the revisit turn's self-resume apart from a user resume that
+        # landed meanwhile (user changes carry no turn id).
+        self._active_landings: set[tuple[str, str, int]] = set()
+        # Revisit turns injected for a goal, as turn_id -> goal_id: when a
+        # resume lands while one runs unbound, ``track_turn`` binds it so
+        # the turn is charged to the goal for its whole turn.
+        self._revisit_turns: dict[str, str] = {}
+        self._max_agent_resumes = max_agent_resumes
         self.store = UnifiedGoalStore(goal_path(session_dir), persistent=persistent)
         self.controller = GoalController(
             UnifiedGoalHost(
                 require_session=require_session,
                 available=available,
                 max_token_budget=max_token_budget,
+                max_agent_resumes=max_agent_resumes,
                 cost_budget_available=cost_budget_available,
                 changed=self._changed,
             ),
@@ -368,12 +403,63 @@ class UnifiedSessionGoal:
     def _changed(self, change: GoalChange) -> None:
         self._publish()
         _record_change(self._hooks, change.source, change.previous, change.goal)
+        if (
+            change.source == "model"
+            and change.turn_id is not None
+            and change.goal is not None
+            and change.goal.status is GoalStatus.ACTIVE
+        ):
+            # A landing by a turn's own tool call: the adapter's revisit
+            # tail uses it to keep a revisit turn that resumed the goal
+            # itself from being interrupted as unwanted.
+            self._active_landings.add((
+                change.turn_id,
+                change.goal.goal_id,
+                change.goal.revision,
+            ))
         # A stop waits for the end of its turn so its notice has the final
         # counts. Notices queued after it wait too, or a new goal would show
         # before the goal it replaced had finished.
         if change.source == "model" and change.action == "set" and change.goal:
             self._model_created = change.goal.goal_id
-        if change.source == "user" or change.action == "set":
+        if change.source == "model" and change.action in {"block", "pause"}:
+            # A model block or pause earns a revisit request for the
+            # adapter's idle path (enqueue point a).
+            self._enqueue_revisit(change.previous, change.goal)
+        # A model resume that landed ACTIVE takes the notice path; one that
+        # landed non-ACTIVE (budget reached again) resumed nothing and takes
+        # the stop path below, so the transcript shows the stop notice
+        # instead of a "Goal resumed".
+        model_resume_landed_active = (
+            change.source == "model"
+            and change.action == "resume"
+            and change.goal is not None
+            and change.goal.status is GoalStatus.ACTIVE
+        )
+        if (
+            change.source == "user"
+            or change.action == "set"
+            or model_resume_landed_active
+        ):
+            if model_resume_landed_active and self._stopped_from is not None:
+                # The model stopped the goal in this turn and resumed it
+                # before the turn ended: the stop's notice can no longer wait
+                # for the turn end — the goal is active again, so the turn end
+                # would find no stop to report. Queue the stop notice at the
+                # position it was held for, ahead of the resume notice, and
+                # let flush_notices record both in order.
+                stopped = change_notice(None, self._stopped_from, change.previous)
+                if stopped is None:
+                    stopped = change_notice(None, self._stopped_from, self._stopped_to)
+                if stopped is not None:
+                    at = self._stop_at
+                    self._pending_notices.insert(
+                        len(self._pending_notices) if at is None else at,
+                        (stopped, change.turn_id),
+                    )
+                self._stopped_from = None
+                self._stopped_to = None
+                self._stop_at = None
             notice = change_notice(change.action, change.previous, change.goal)
             if notice is not None:
                 if change.source == "model":
@@ -523,12 +609,28 @@ class UnifiedSessionGoal:
         self, turn_id: str, origin: TurnOrigin, *, started: bool
     ) -> None:
         """Bind a starting turn; a running one binds only to a goal the model
-        created in it, so that turn is charged too.
+        created in it, so that turn is charged too — or to the goal a resume
+        brought back while a revisit turn ran unbound.
         """
         goal = self.store.goal
         if not started and (
             goal is None or goal.goal_id != self._model_created or self.bound(turn_id)
         ):
+            # A resume may have landed while this revisit turn ran unbound:
+            # the goal is ACTIVE again, so ``bind_turn`` succeeds and the
+            # turn is charged to it for its whole turn (usage cumulative
+            # since turn start) at end_turn, like a model-created goal's
+            # turn (amends the design limitation that a revisit turn is
+            # never charged).
+            if (
+                goal is not None
+                and goal.status is GoalStatus.ACTIVE
+                and not self.bound(turn_id)
+                and self._revisit_turns.get(turn_id) == goal.goal_id
+            ):
+                # A revisit turn bound mid-turn gets no continuation notice
+                # of its own, so it must not count as one.
+                await self.turn_started(turn_id, origin, count_continuation=False)
             return
         if not started:
             # Only the turn that created the goal joins it, and only once: a
@@ -536,12 +638,27 @@ class UnifiedSessionGoal:
             self._model_created = None
         if not started and turn_id in self._stopped_turns:
             self._turn_offsets[turn_id] = self._turn_usage.get(turn_id, _TurnUsage())
+        if goal is not None and self._revisit_turns.get(turn_id) == goal.goal_id:
+            # A registered revisit turn first observed with started=True
+            # (e.g. a user resume landed while it ran) gets no continuation
+            # notice of its own, so it must not count as one.
+            await self.turn_started(turn_id, origin, count_continuation=False)
+            return
         await self.turn_started(turn_id, origin)
 
-    async def turn_started(self, turn_id: str, origin: TurnOrigin) -> None:
+    async def turn_started(
+        self, turn_id: str, origin: TurnOrigin, *, count_continuation: bool = True
+    ) -> None:
         await self._apply(
             lambda goal, accounting: GoalEffects(
-                goal, bind_turn(goal, accounting, turn_id=turn_id, origin=origin)
+                goal,
+                bind_turn(
+                    goal,
+                    accounting,
+                    turn_id=turn_id,
+                    origin=origin,
+                    count_continuation=count_continuation,
+                ),
             )
         )
 
@@ -596,6 +713,12 @@ class UnifiedSessionGoal:
     async def turn_ended(self, end: TurnEnd) -> None:
         # A goal the model created belongs to the turn that created it.
         self._model_created = None
+        self._revisit_turns.pop(end.turn_id, None)
+        # A finished turn's landings are spent: the revisit tail only
+        # consults them while the turn runs.
+        self._active_landings = {
+            landing for landing in self._active_landings if landing[0] != end.turn_id
+        }
         await self._apply(
             lambda goal, accounting: end_turn(goal, accounting, end, now_ms=now_ms())
         )
@@ -672,6 +795,43 @@ class UnifiedSessionGoal:
             self._turn_usage[turn_id] = self._turn_usage.get(
                 turn_id, _TurnUsage()
             ).at_least(counted)
+
+    def _enqueue_revisit(
+        self, previous: PublicGoal | None, goal: PublicGoal | None
+    ) -> None:
+        """Queue a stop-revisit request for the adapter's idle path, if allowed.
+
+        Only a BLOCKED goal with a revisit-worthy reason, or a PAUSED goal
+        the model paused itself (reason MODEL — a pause the user asked for
+        never enqueues), enqueues, only once per (goal_id, revision), and
+        only while the self-resume allowance remains: a doomed invitation
+        (spent allowance, or the allowance off at 0) is never queued.
+        ``previous`` is accepted for parity with the other change helpers;
+        the gate reads only ``goal``.
+        """
+        if goal is None:
+            return
+        reason = goal.status_reason
+        if reason is None:
+            return
+        # A BLOCKED goal with a revisit-worthy reason, or a PAUSED goal the
+        # model paused itself (reason MODEL). A pause the user asked for
+        # (reason USER) never enqueues — explicit user control stays
+        # absolute.
+        revisit_worthy = (
+            goal.status is GoalStatus.BLOCKED and reason in _REVISIT_REASONS
+        ) or (goal.status is GoalStatus.PAUSED and reason is GoalStatusReason.MODEL)
+        if not revisit_worthy:
+            return
+        key = (goal.goal_id, goal.revision)
+        if key in self._revisited:
+            return
+        pending = self._pending_revisit
+        if pending is not None and (pending[0], pending[1]) == key:
+            return
+        if self.store.accounting.agent_resumes_used >= self._max_agent_resumes():
+            return
+        self._pending_revisit = (goal.goal_id, goal.revision, reason)
 
     async def _report_stop(self, end: TurnEnd) -> None:
         """Show the stop after its turn, with that turn charged; a complete
@@ -770,10 +930,53 @@ class UnifiedSessionGoal:
     def bound(self, turn_id: str) -> bool:
         return turn_id in self.store.accounting.turns
 
+    def note_revisit_turn(self, turn_id: str, goal_id: str) -> None:
+        """Remember a revisit turn injected for ``goal_id``.
+
+        The revisit turn starts unbound (``bind_turn`` requires ACTIVE);
+        when a resume lands while it runs, ``track_turn`` binds it so the
+        turn is charged for its whole turn (usage cumulative since turn
+        start) at end_turn, like a model-created goal's turn. The adapter
+        calls this when the revisit turn starts.
+        """
+        self._revisit_turns[turn_id] = goal_id
+
+    def resumed_by_turn(self, turn_id: str, goal_id: str, revision: int) -> bool:
+        """Whether ``turn_id``'s own change landed ``goal_id`` ACTIVE at
+        ``revision``.
+
+        The revisit tail uses it to keep a revisit turn that resumed the
+        goal itself (``update_goal`` active mid-turn) from being
+        interrupted as unwanted; a user resume carries no turn id and
+        never matches.
+        """
+        return (turn_id, goal_id, revision) in self._active_landings
+
     @property
     def stop_pending(self) -> bool:
         """Whether a stop waits for the end of its turn to be reported."""
         return self._stopped_from is not None
+
+    def pending_revisit(self) -> tuple[str, int, GoalStatusReason] | None:
+        """The queued stop-revisit request, if any; a lock-free read."""
+        return self._pending_revisit
+
+    async def claim_revisit(self, goal_id: str, revision: int) -> bool:
+        """Claim the queued revisit request for ``(goal_id, revision)``.
+
+        Check-and-mark under the revisit lock: True only for the one caller
+        that wins the race. The claim consumes the slot and marks the
+        revision, so the injection stands down at most once per
+        (goal_id, revision) per process — a later tick for the same revision
+        loses, and the durable block notice is the loudness channel.
+        """
+        async with self._revisit_lock:
+            pending = self._pending_revisit
+            if pending is None or (pending[0], pending[1]) != (goal_id, revision):
+                return False
+            self._pending_revisit = None
+            self._revisited.add((goal_id, revision))
+            return True
 
     async def _apply(
         self,
@@ -801,6 +1004,11 @@ class UnifiedSessionGoal:
         if effects.goal != previous:
             _record_change(self._hooks, "engine", previous, effects.goal)
             self._note_stop(previous, effects.goal)
+            # An engine-made transition to BLOCKED (a streak block at turn
+            # end) earns a revisit request too (enqueue point b); the reason
+            # filter inside _enqueue_revisit excludes the TURN_FAILED,
+            # usage-limit and budget stops.
+            self._enqueue_revisit(previous, effects.goal)
         self._publish()
         return effects
 

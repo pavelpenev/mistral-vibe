@@ -78,6 +78,10 @@ SETTING_GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
             "headless_keep_processes",
             "wake_on_process_end",
             "max_goal_token_budget",
+            "goal_max_agent_resumes",
+            "goal_continuation_prompt",
+            "goal_block_revisit_prompt",
+            "goal_block_revisit",
         }),
     ),
     (

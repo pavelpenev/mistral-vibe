@@ -14,6 +14,7 @@ from vibe.app_server._goal_engine import (
     count_tools,
     end_turn,
     observe_usage,
+    revisit_message,
     settle_abandoned_turns,
     user_action_note,
     with_running_turns,
@@ -365,7 +366,177 @@ def test_the_continuation_message_keeps_the_full_objective_and_the_block_rule() 
     # Assert
     assert "Keep the full objective" in message
     assert "for 3 goal turns in a row" in message
-    assert "would benefit from clarification" in message
+    assert "never because work is hard, slow, or uncertain" in message
+
+
+def test_empty_prompt_is_byte_identical_to_the_stock_continuation() -> None:
+    # Prepare
+    goal = _goal(budget=1000)
+
+    # Do
+    stock = continuation_message(goal)
+    empty = continuation_message(goal, prompt="")
+
+    # Assert
+    assert empty == stock
+    assert "Continue working toward the session goal" in empty
+    assert "Ship &lt;it&gt; &amp; test" in empty
+
+
+def test_custom_prompt_replaces_the_stock_text_entirely() -> None:
+    # Do
+    message = continuation_message(_goal(budget=1000), prompt="Custom text only.")
+
+    # Assert
+    assert message == "Custom text only."
+    assert "Continue working toward the session goal" not in message
+
+
+def test_custom_prompt_substitutes_known_tokens() -> None:
+    # Prepare
+    goal = _goal(budget=1000)
+
+    # Do
+    message = continuation_message(
+        goal, prompt="Objective: {objective} (revision {revision}; {usage})"
+    )
+
+    # Assert
+    assert message == (
+        "Objective: Ship &lt;it&gt; &amp; test "
+        f"(revision {goal.objective_revision}; 0 of 1000 tokens used, 1000 remaining)"
+    )
+
+
+def test_custom_prompt_passes_brace_laden_text_through_verbatim() -> None:
+    # Prepare
+    goal = _goal(budget=1000)
+    prompt = "lone { and } and {unknown} stay; {{objective}} wraps the value"
+
+    # Do
+    message = continuation_message(goal, prompt=prompt)
+
+    # Assert
+    assert "lone { and } and {unknown} stay" in message
+    # {{objective}} deterministically yields {<escaped value>}.
+    assert "{Ship &lt;it&gt; &amp; test}" in message
+
+
+def test_custom_prompt_does_not_reexpand_substituted_user_data() -> None:
+    # Prepare: the objective itself contains a token-shaped string.
+    goal = create_goal(
+        "do {usage} then stop", token_budget=1000, max_budget=None, now_ms=0
+    )
+
+    # Do
+    message = continuation_message(goal, prompt="O: {objective} U: {usage}")
+
+    # Assert: the {usage} inside the objective is user data, substituted last
+    # and never re-expanded; only the prompt's own {usage} token is replaced.
+    assert "O: do {usage} then stop" in message
+    assert message.count("{usage}") == 1
+    assert "U: 0 of 1000 tokens used, 1000 remaining" in message
+
+
+def test_the_revisit_message_uses_the_built_in_text_by_default() -> None:
+    # Do
+    message = revisit_message(_goal(), reason="model", max_resumes=3, resumes_used=1)
+
+    # Assert
+    assert message.startswith(
+        "Vibe note: the session goal is now blocked (reason: model)."
+    )
+    assert "You have 2 self-resume(s) left on this goal" in message
+    assert "Continue working toward the session goal" not in message
+
+
+def test_the_revisit_message_uses_the_paused_variant_for_a_model_paused_goal() -> None:
+    # Prepare: a goal the model paused itself
+    paused = _goal(status=GoalStatus.PAUSED).model_copy(
+        update={"status_reason": GoalStatusReason.MODEL}
+    )
+
+    # Do
+    message = revisit_message(paused, reason="model", max_resumes=3, resumes_used=1)
+
+    # Assert
+    assert message.startswith(
+        "Vibe note: the session goal is now paused by you (reason: model)."
+    )
+    assert "You have 2 self-resume(s) left on this goal" in message
+    assert "now blocked" not in message
+
+
+def test_the_revisit_message_never_uses_the_paused_variant_for_a_user_pause() -> None:
+    # Prepare: a goal the user paused — the paused variant claims "You
+    # paused the goal yourself", which would be false for a user pause.
+    paused = _goal(status=GoalStatus.PAUSED).model_copy(
+        update={"status_reason": GoalStatusReason.USER}
+    )
+
+    # Do
+    message = revisit_message(paused, reason="user", max_resumes=3, resumes_used=1)
+
+    # Assert: the blocked variant is selected instead.
+    assert message.startswith(
+        "Vibe note: the session goal is now blocked (reason: user)."
+    )
+    assert "now paused" not in message
+
+
+def test_a_custom_revisit_prompt_replaces_the_built_in_text() -> None:
+    # Do
+    message = revisit_message(
+        _goal(),
+        reason="no_progress",
+        max_resumes=3,
+        resumes_used=0,
+        prompt="Custom revisit: {reason} ({remaining} left)",
+    )
+
+    # Assert
+    assert message == "Custom revisit: no_progress (3 left)"
+    assert "Vibe note" not in message
+
+
+def test_the_revisit_message_passes_brace_laden_text_through_verbatim() -> None:
+    # Prepare
+    prompt = "lone { and } and {unknown} stay; {{reason}} wraps the reason"
+
+    # Do
+    message = revisit_message(
+        _goal(), reason="model", max_resumes=3, resumes_used=0, prompt=prompt
+    )
+
+    # Assert
+    assert "lone { and } and {unknown} stay" in message
+    # {{reason}} deterministically yields {<reason>}.
+    assert "{model}" in message
+
+
+def test_the_revisit_remaining_clamps_at_zero() -> None:
+    # Do / Assert: a spent allowance and a cap lowered below the spent count
+    # both clamp {remaining} to 0.
+    spent = revisit_message(_goal(), reason="model", max_resumes=3, resumes_used=3)
+    lowered = revisit_message(_goal(), reason="model", max_resumes=2, resumes_used=5)
+    assert "You have 0 self-resume(s) left" in spent
+    assert "You have 0 self-resume(s) left" in lowered
+
+
+def test_the_revisit_message_replaces_remaining_before_reason() -> None:
+    # Prepare: the reason carries a token-shaped string; it is substituted
+    # last and never re-expanded.
+    # Do
+    message = revisit_message(
+        _goal(),
+        reason="blocked {remaining} hard",
+        max_resumes=3,
+        resumes_used=1,
+        prompt="{reason} | {remaining}",
+    )
+
+    # Assert
+    assert message == "blocked {remaining} hard | 2"
 
 
 def test_the_budget_note_asks_the_turn_to_wrap_up() -> None:

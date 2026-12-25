@@ -587,8 +587,9 @@ async def test_empty_continuations_block_the_goal_and_say_why(
     """*Prepare*: A model that answers every continuation with nothing.
     *Do*: Set a goal and let it run.
     *Assert*: After three empty continuations the goal is blocked for lack of
-    progress, no continuation follows, and the notice says why and how to
-    resume.
+    progress, exactly one block-revisit turn follows it (the injection is the
+    feature working as designed), no call follows the revisit, and the notice
+    says why and how to resume.
     """
     # Prepare
     session = backend_contract_persistent_session
@@ -607,22 +608,54 @@ async def test_empty_continuations_block_the_goal_and_say_why(
         while not _notices(session, "blocked"):
             await asyncio.sleep(0.02)
     calls = len(backend_contract_mistral_api.calls)
-    await asyncio.sleep(1.5)
+    # The NO_PROGRESS block earns exactly one revisit turn at the next idle
+    # moment.
+    async with asyncio.timeout(5):
+        while len(backend_contract_mistral_api.calls) < calls + 1:
+            await asyncio.sleep(0.02)
 
     # Assert
     goal = session.state.session.goal
     assert goal is not None
     assert goal.status_reason is GoalStatusReason.NO_PROGRESS
-    assert len(backend_contract_mistral_api.calls) == calls
+    # Five calls in total: the goal turn, three continuations, one revisit.
+    assert len(backend_contract_mistral_api.calls) == calls + 1
+    # The revisit call carries the built-in block-revisit text, naming the
+    # no_progress reason and the self-resume allowance.
+    revisit_messages = json.loads(
+        backend_contract_mistral_api.calls[-1].request.content
+    )["messages"]
+    revisit_texts = [
+        message["content"]
+        if isinstance(message["content"], str)
+        else "".join(
+            block.get("text", "")
+            for block in message["content"]
+            if isinstance(block, dict)
+        )
+        for message in revisit_messages
+        if message.get("role") == "user"
+    ]
+    assert any(
+        "session goal is now blocked (reason: no_progress)" in text
+        and "self-resume" in text
+        for text in revisit_texts
+    )
+    # The revisit records no continuation notice of its own.
     events = [event for event, _ in _goal_notices(session)]
     assert events == ["set", "continued", "continued", "continued", "blocked"]
     [blocked] = _notices(session, "blocked")
     assert blocked.message == (
         "Goal blocked: the last 3 automatic turns ended without an answer or a "
-        "tool call. Run /goal resume to continue."
+        "tool call. Run /goal resume to continue, or let the goal resume itself "
+        "within its self-resume allowance."
     )
     assert isinstance(blocked.detail, GoalNoticeDetail)
     assert blocked.detail.error is not None
+    # Quiescence: the unbound revisit turn changes nothing, so no sixth
+    # call follows it.
+    await asyncio.sleep(1.5)
+    assert len(backend_contract_mistral_api.calls) == calls + 1
 
 
 @pytest.mark.both_paths

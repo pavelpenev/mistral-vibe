@@ -165,13 +165,16 @@ class _FakeGoalHooks:
 _SESSION_ID = "session-1"
 
 
-def _session_goal(session_dir: Path, hooks: _FakeGoalHooks) -> UnifiedSessionGoal:
+def _session_goal(
+    session_dir: Path, hooks: _FakeGoalHooks, *, max_agent_resumes: int = 3
+) -> UnifiedSessionGoal:
     return UnifiedSessionGoal(
         session_dir,
         hooks=hooks,
         require_session=lambda _session_id: None,
         available=lambda: True,
         max_token_budget=lambda: None,
+        max_agent_resumes=lambda: max_agent_resumes,
         cost_budget_available=lambda: True,
         persistent=lambda: True,
     )
@@ -1165,12 +1168,14 @@ async def test_a_goal_blocked_by_empty_continuations_says_why_and_how_to_resume(
     [notice] = [notice for notice in hooks.notices if notice.detail.event == "blocked"]
     assert notice.message == (
         "Goal blocked: the last 3 automatic turns ended without an answer or a "
-        "tool call. Run /goal resume to continue."
+        "tool call. Run /goal resume to continue, or let the goal resume itself "
+        "within its self-resume allowance."
     )
     assert notice.detail.status_reason is GoalStatusReason.NO_PROGRESS
     assert notice.detail.error == (
         "the last 3 automatic turns ended without an answer or a tool call. "
-        "Run /goal resume to continue."
+        "Run /goal resume to continue, or let the goal resume itself within its "
+        "self-resume allowance."
     )
 
 
@@ -1197,10 +1202,941 @@ async def test_a_goal_the_model_blocks_says_so_and_how_to_resume(
     # Assert
     [notice] = [notice for notice in hooks.notices if notice.detail.event == "blocked"]
     assert notice.message == (
-        "Goal blocked: the agent marked it blocked. Run /goal resume to continue."
+        "Goal blocked: the agent marked it blocked. Run /goal resume to continue, "
+        "or let the goal resume itself within its self-resume allowance."
     )
     assert notice.detail.status_reason is GoalStatusReason.MODEL
     assert notice.detail.error is not None
+
+
+@pytest.mark.asyncio
+async def test_a_goal_the_model_resumes_names_its_turn_in_the_notice_detail(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal the model blocked in a turn that has since ended.
+    *Do*: The model resumes it from a later turn.
+    *Assert*: Exactly one "Goal resumed" notice is recorded, naming that turn
+    in its detail, and still recorded without a turn of its own.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.flush_notices()
+    hooks.notices.clear()
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-1", turn_id="t-1"
+    )
+    await goal.turn_ended(_turn_end("t-1"))
+    hooks.notices.clear()
+    hooks.notice_turns.clear()
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-2"
+    )
+    await goal.flush_notices()
+
+    # Assert
+    assert [notice.detail.event for notice in hooks.notices] == ["resumed"]
+    [notice] = hooks.notices
+    assert notice.message == "Goal resumed"
+    assert notice.detail.turn_id == "t-2"
+    assert hooks.notice_turns == [None]
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_a_goal_the_model_blocks_then_resumes_in_one_turn(tmp_path: Path) -> None:
+    """*Prepare*: A running turn whose model marks its goal blocked and then
+    resumes it itself before the turn ends.
+    *Do*: End the turn.
+    *Assert*: The transcript records the block and the resume in order: one
+    "Goal blocked" notice, then one "Goal resumed" notice naming the turn.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.flush_notices()
+    hooks.notices.clear()
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-1", turn_id="t-1"
+    )
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-1"
+    )
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    assert [notice.detail.event for notice in hooks.notices] == ["blocked", "resumed"]
+    blocked, resumed = hooks.notices
+    assert blocked.message == (
+        "Goal blocked: the agent marked it blocked. Run /goal resume to continue, "
+        "or let the goal resume itself within its self-resume allowance."
+    )
+    assert resumed.message == "Goal resumed"
+    assert resumed.detail.turn_id == "t-1"
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_a_user_resume_notice_names_no_turn(tmp_path: Path) -> None:
+    """*Prepare*: A goal the user pauses, outside any turn.
+    *Do*: The user resumes it.
+    *Assert*: The "Goal resumed" notice is unchanged: no turn named, in its
+    detail or as its own.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.flush_notices()
+    hooks.notices.clear()
+    hooks.notice_turns.clear()
+    await _set_goal(goal, status="paused")
+
+    # Do
+    await _set_goal(goal, status="active")
+    await goal.flush_notices()
+
+    # Assert
+    assert [notice.detail.event for notice in hooks.notices] == ["paused", "resumed"]
+    [resumed] = [notice for notice in hooks.notices if notice.detail.event == "resumed"]
+    assert resumed.message == "Goal resumed"
+    assert resumed.detail.turn_id is None
+    assert hooks.notice_turns == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_retried_model_resume_records_one_notice(tmp_path: Path) -> None:
+    """*Prepare*: A goal the model blocked in a turn that has since ended, and
+    a model resume whose tool call is retried with the same call id.
+    *Do*: Retry the resume call, then flush.
+    *Assert*: Still exactly one "Goal resumed" notice: the retry is answered
+    from its receipt and changes nothing again.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.flush_notices()
+    hooks.notices.clear()
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-1", turn_id="t-1"
+    )
+    await goal.turn_ended(_turn_end("t-1"))
+    hooks.notices.clear()
+    hooks.notice_turns.clear()
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-2"
+    )
+    await goal.flush_notices()
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-2"
+    )
+    await goal.flush_notices()
+
+    # Assert
+    assert [notice.detail.event for notice in hooks.notices] == ["resumed"]
+    assert goal.store.accounting.agent_resumes_used == 1
+
+
+@pytest.mark.asyncio
+async def test_a_model_block_enqueues_a_revisit_request(tmp_path: Path) -> None:
+    """*Prepare*: An active goal with a running turn.
+    *Do*: The model marks the goal blocked.
+    *Assert*: One revisit request is queued for the blocked (goal,
+    revision), carrying the model reason.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BLOCKED
+    assert goal.pending_revisit() == (
+        goal.goal.goal_id,
+        goal.goal.revision,
+        GoalStatusReason.MODEL,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_model_pause_enqueues_a_revisit_request(tmp_path: Path) -> None:
+    """*Prepare*: An active goal with a running turn.
+    *Do*: The model marks the goal paused.
+    *Assert*: One revisit request is queued for the paused (goal,
+    revision), carrying the model reason: a model pause earns the same
+    reconsideration as a block.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await goal.controller.run_tool("update_goal", {"status": "paused"}, call_id="c-1")
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.PAUSED
+    assert goal.goal.status_reason is GoalStatusReason.MODEL
+    assert goal.pending_revisit() == (
+        goal.goal.goal_id,
+        goal.goal.revision,
+        GoalStatusReason.MODEL,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_user_pause_never_enqueues_a_revisit(tmp_path: Path) -> None:
+    """*Prepare*: An active goal with a running turn.
+    *Do*: The user pauses the goal.
+    *Assert*: No revisit request is queued: a pause the user asked for is
+    explicit user control, never a revisit invitation.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await _set_goal(goal, status="paused")
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.PAUSED
+    assert goal.goal.status_reason is GoalStatusReason.USER
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_the_revisit_gate_itself_rejects_a_user_pause(tmp_path: Path) -> None:
+    """*Prepare*: A goal the user paused.
+    *Do*: Call the enqueue gate directly with the user-paused goal.
+    *Assert*: Nothing is queued: the gate itself rejects a user pause,
+    so no future call path can invite a revisit over explicit user
+    control.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await _set_goal(goal, status="paused")
+    assert goal.goal is not None
+    assert goal.goal.status_reason is GoalStatusReason.USER
+
+    # Do
+    goal._enqueue_revisit(None, goal.goal)
+
+    # Assert
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_a_zero_resume_allowance_never_enqueues_a_revisit_on_pause(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal whose self-resume allowance is off (max 0).
+    *Do*: The model marks the goal paused.
+    *Assert*: No revisit request is queued: a doomed invitation is never
+    queued when the allowance is off.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks, max_agent_resumes=0)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await goal.controller.run_tool("update_goal", {"status": "paused"}, call_id="c-1")
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.PAUSED
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_a_spent_resume_allowance_does_not_enqueue_a_revisit_on_pause(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal with a one-resume allowance, already spent by a
+    model resume; the first pause's request was claimed.
+    *Do*: The model pauses the goal again.
+    *Assert*: No new revisit request is queued: the allowance gate at
+    enqueue keeps a doomed invitation from being queued.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks, max_agent_resumes=1)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "paused"}, call_id="c-1")
+    assert goal.goal is not None
+    assert await goal.claim_revisit(goal.goal.goal_id, goal.goal.revision)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-1"
+    )
+    assert goal.store.accounting.agent_resumes_used == 1
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "paused"}, call_id="c-3", turn_id="t-1"
+    )
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.PAUSED
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_a_pause_resume_repause_enqueues_the_new_revision(tmp_path: Path) -> None:
+    """*Prepare*: A goal whose first pause's revisit was claimed, then
+    resumed by the model (spending one allowance).
+    *Do*: The model pauses the goal again — a new revision.
+    *Assert*: A new revisit request is queued for the new (goal,
+    revision): the per-revision dedupe does not suppress a new
+    transition.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "paused"}, call_id="c-1")
+    assert goal.goal is not None
+    first_revision = goal.goal.revision
+    assert await goal.claim_revisit(goal.goal.goal_id, first_revision)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-1"
+    )
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "paused"}, call_id="c-3", turn_id="t-1"
+    )
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.PAUSED
+    assert goal.goal.revision != first_revision
+    assert goal.pending_revisit() == (
+        goal.goal.goal_id,
+        goal.goal.revision,
+        GoalStatusReason.MODEL,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_engine_streak_block_enqueues_a_revisit_request(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An active goal.
+    *Do*: End three continuations in a row that neither answer nor call a
+    tool.
+    *Assert*: The streak block queues one revisit request for the blocked
+    (goal, revision), carrying the no_progress reason.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+
+    # Do
+    for index in range(3):
+        await goal.turn_started(f"t-{index}", TurnOrigin.CONTINUATION)
+        await goal.turn_ended(_empty_turn_end(f"t-{index}"))
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BLOCKED
+    assert goal.pending_revisit() == (
+        goal.goal.goal_id,
+        goal.goal.revision,
+        GoalStatusReason.NO_PROGRESS,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_failed_block_does_not_enqueue_a_revisit(tmp_path: Path) -> None:
+    """*Prepare*: An active goal with a running turn.
+    *Do*: End the turn in failure, which blocks the goal with the
+    turn_failed reason.
+    *Assert*: No revisit request is queued: the reason filter excludes
+    turn_failed blocks.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await goal.turn_ended(
+        TurnEnd(
+            turn_id="t-1",
+            origin=TurnOrigin.CONTINUATION,
+            outcome=TurnOutcome.FAILED,
+            error_code="backend_error",
+            tool_calls=0,
+            succeeded_tool_calls=0,
+            failed_tool_calls=0,
+            error_message="boom",
+        )
+    )
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BLOCKED
+    assert goal.goal.status_reason is GoalStatusReason.TURN_FAILED
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_a_zero_resume_allowance_never_enqueues_a_revisit(tmp_path: Path) -> None:
+    """*Prepare*: A goal whose self-resume allowance is off (max 0).
+    *Do*: The model marks the goal blocked.
+    *Assert*: No revisit request is queued: a doomed invitation is never
+    queued when the allowance is off.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks, max_agent_resumes=0)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BLOCKED
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_a_spent_resume_allowance_does_not_enqueue_a_revisit(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal with a one-resume allowance, already spent by a
+    model resume; the first block's request was claimed.
+    *Do*: The model marks the goal blocked again.
+    *Assert*: No new revisit request is queued: the allowance gate at
+    enqueue keeps a doomed invitation from being queued.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks, max_agent_resumes=1)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+    assert goal.goal is not None
+    assert await goal.claim_revisit(goal.goal.goal_id, goal.goal.revision)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-1"
+    )
+    assert goal.store.accounting.agent_resumes_used == 1
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-3", turn_id="t-1"
+    )
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BLOCKED
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_claim_revisit_marks_the_revision_for_one_caller(tmp_path: Path) -> None:
+    """*Prepare*: A queued revisit request.
+    *Do*: Claim it twice, and claim a different revision.
+    *Assert*: The first claim wins and consumes the request; every later
+    caller loses, and the revision stays marked so the same block cannot
+    be revisited again in this process.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+    assert goal.goal is not None
+    goal_id, revision = goal.goal.goal_id, goal.goal.revision
+
+    # Do / Assert
+    assert await goal.claim_revisit(goal_id, revision)
+    assert goal.pending_revisit() is None
+    assert not await goal.claim_revisit(goal_id, revision)
+    assert not await goal.claim_revisit(goal_id, revision + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_block_persisting_across_its_turn_does_not_reenqueue(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal the model blocked in a running turn, whose revisit
+    request was claimed.
+    *Do*: End the turn: the charge lands on the still-blocked goal at the
+    same (goal, revision) — no new transition.
+    *Assert*: No new revisit request is queued: the claimed revision stays
+    marked and the persisting block enqueues nothing.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+    assert goal.goal is not None
+    assert await goal.claim_revisit(goal.goal.goal_id, goal.goal.revision)
+
+    # Do
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BLOCKED
+    assert goal.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_a_resume_then_reblock_enqueues_the_new_revision(tmp_path: Path) -> None:
+    """*Prepare*: A goal whose first block's revisit was claimed, then
+    resumed by the model (spending one allowance).
+    *Do*: The model blocks the goal again — a new revision.
+    *Assert*: A new revisit request is queued for the new (goal,
+    revision): the per-revision dedupe does not suppress a new
+    transition.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+    assert goal.goal is not None
+    first_revision = goal.goal.revision
+    assert await goal.claim_revisit(goal.goal.goal_id, first_revision)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-1"
+    )
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-3", turn_id="t-1"
+    )
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BLOCKED
+    assert goal.goal.revision != first_revision
+    assert goal.pending_revisit() == (
+        goal.goal.goal_id,
+        goal.goal.revision,
+        GoalStatusReason.MODEL,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_restored_session_has_no_pending_revisit(tmp_path: Path) -> None:
+    """*Prepare*: A session whose goal was blocked, queuing a revisit
+    request, then closed and reopened in a new host over the same store.
+    *Do*: Restore the reopened session.
+    *Assert*: No revisit request is pending: revisit state is in-memory
+    only, and pre-restart blocks do not re-trigger.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+    assert goal.pending_revisit() is not None
+
+    # Do
+    reopened = _session_goal(tmp_path, _FakeGoalHooks())
+    await reopened.restore()
+
+    # Assert
+    assert reopened.goal is not None
+    assert reopened.goal.status is GoalStatus.BLOCKED
+    assert reopened.pending_revisit() is None
+
+
+@pytest.mark.asyncio
+async def test_a_resume_during_the_revisit_turn_binds_it_and_charges_its_work(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal the model blocked with a token budget, and its
+    revisit turn started unbound (``bind_turn`` requires ACTIVE).
+    *Do*: The model self-resumes inside the revisit turn; the running turn
+    is observed again, reports usage past the budget, and ends.
+    *Assert*: Once the goal is ACTIVE again the turn binds: its post-resume
+    work stops the goal at its budget mid-turn and is charged at end_turn.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going", tokenBudget=100)
+    goal_id = goal.goal.goal_id if goal.goal is not None else ""
+    assert goal_id
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-block", turn_id="t-1"
+    )
+    # The revisit turn starts unbound while the goal is blocked.
+    await goal.track_turn("t-revisit", TurnOrigin.CONTINUATION, started=True)
+    assert not goal.bound("t-revisit")
+    goal.note_revisit_turn("t-revisit", goal_id)
+    hooks.running_turn = "t-revisit"
+
+    # Do: the model self-resumes inside the revisit turn
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-resume", turn_id="t-revisit"
+    )
+    assert goal.goal is not None and goal.goal.status is GoalStatus.ACTIVE
+    # The running turn is observed again: it binds now that the goal is active.
+    await goal.track_turn("t-revisit", TurnOrigin.CONTINUATION, started=False)
+    assert goal.bound("t-revisit")
+    await goal.turn_progressed("t-revisit", tokens=60, time_ms=1_000)
+    await goal.turn_progressed("t-revisit", tokens=150, time_ms=2_500)
+
+    # Assert: the resumed work crossed the budget, so the goal stops
+    # mid-turn and the running turn is told to wrap up.
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BUDGET_LIMITED
+    assert len(hooks.steered) == 1
+    # The turn's end charges the post-resume work to the goal.
+    await goal.turn_ended(_turn_end("t-revisit"))
+    assert goal.store.goal is not None
+    assert goal.store.goal.tokens_used == 150
+    assert goal.store.goal.status is GoalStatus.BUDGET_LIMITED
+
+
+@pytest.mark.asyncio
+async def test_a_user_resume_during_the_revisit_turn_binds_it_too(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal the model blocked, and its revisit turn started
+    unbound.
+    *Do*: The user resumes the goal mid-turn; the running revisit turn is
+    observed again and ends.
+    *Assert*: The turn binds on the user's resume too, and its work is
+    charged at end_turn.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    goal_id = goal.goal.goal_id if goal.goal is not None else ""
+    assert goal_id
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-block", turn_id="t-1"
+    )
+    await goal.track_turn("t-revisit", TurnOrigin.CONTINUATION, started=True)
+    assert not goal.bound("t-revisit")
+    goal.note_revisit_turn("t-revisit", goal_id)
+
+    # Do: the user resumes the goal inside the revisit turn
+    await _set_goal(goal, status="active")
+    assert goal.goal is not None and goal.goal.status is GoalStatus.ACTIVE
+    await goal.track_turn("t-revisit", TurnOrigin.CONTINUATION, started=False)
+    assert goal.bound("t-revisit")
+    await goal.turn_progressed("t-revisit", tokens=50, time_ms=1_000)
+    await goal.turn_ended(_turn_end("t-revisit"))
+
+    # Assert
+    assert goal.store.goal is not None
+    assert goal.store.goal.tokens_used == 50
+    assert goal.store.goal.status is GoalStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_turn_end_prunes_its_own_active_landings(tmp_path: Path) -> None:
+    """*Prepare*: Two turns each land the stopped goal ACTIVE with their
+    own tool call, so each turn has an active landing.
+    *Do*: The first turn ends.
+    *Assert*: Its landing is pruned; the other turn's landing survives.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    goal_id = goal.goal.goal_id if goal.goal is not None else ""
+    assert goal_id
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-block", turn_id="t-1"
+    )
+    # t-1 self-resumes; its landing is recorded.
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-resume-1", turn_id="t-1"
+    )
+    assert goal.goal is not None and goal.goal.status is GoalStatus.ACTIVE
+    revision_1 = goal.goal.revision
+    assert goal.resumed_by_turn("t-1", goal_id, revision_1)
+    # The goal stops again; t-2 self-resumes it too.
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-block-2", turn_id="t-2"
+    )
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-resume-2", turn_id="t-2"
+    )
+    assert goal.goal is not None and goal.goal.status is GoalStatus.ACTIVE
+    revision_2 = goal.goal.revision
+    assert goal.resumed_by_turn("t-2", goal_id, revision_2)
+
+    # Do
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    assert not goal.resumed_by_turn("t-1", goal_id, revision_1)
+    assert goal.resumed_by_turn("t-2", goal_id, revision_2)
+
+
+@pytest.mark.asyncio
+async def test_a_revisit_turn_bound_mid_turn_does_not_count_as_a_continuation(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A blocked goal's revisit turn runs unbound; the model
+    self-resumes inside it, so the turn binds mid-turn.
+    *Do*: A real continuation starts afterwards.
+    *Assert*: The mid-turn bind did not increment the continuation counter,
+    so the continuation's notice carries number 1, not 2.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    goal_id = goal.goal.goal_id if goal.goal is not None else ""
+    assert goal_id
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-block", turn_id="t-1"
+    )
+    # The revisit turn starts unbound while the goal is blocked.
+    await goal.track_turn("t-revisit", TurnOrigin.CONTINUATION, started=True)
+    assert not goal.bound("t-revisit")
+    goal.note_revisit_turn("t-revisit", goal_id)
+
+    # Do: the model self-resumes inside the revisit turn, which binds it
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-resume", turn_id="t-revisit"
+    )
+    await goal.track_turn("t-revisit", TurnOrigin.CONTINUATION, started=False)
+    assert goal.bound("t-revisit")
+
+    # Assert: the mid-turn bind is not counted as a continuation
+    assert goal.store.accounting.continuations == 0
+
+    # Do: a real continuation starts
+    await goal.continuation_started("t-next", notice_id="notice-1")
+
+    # Assert: its notice is continuation number 1
+    assert goal.store.accounting.continuations == 1
+    continued = [
+        notice for notice in hooks.notices if notice.detail.event == "continued"
+    ]
+    assert [notice.detail.continuation for notice in continued] == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_revisit_turn_first_seen_started_does_not_count_as_a_continuation(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal a user-origin turn blocked, that turn ended, and
+    the revisit turn registered (the adapter notes it when the turn starts,
+    before the first session snapshot observes it).
+    *Do*: The user resumes the goal in that window, so the revisit turn is
+    first observed with ``started=True`` while the goal is ACTIVE; then a
+    real continuation starts.
+    *Assert*: The revisit turn binds but does not increment the
+    continuation counter, so the continuation's notice carries number 1,
+    not 2; a normal turn first seen with ``started=True`` still counts.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    goal_id = goal.goal.goal_id if goal.goal is not None else ""
+    assert goal_id
+    # A user-origin turn works on the goal; the model blocks it there, and
+    # that turn ends (the stop notice is reported with it).
+    await goal.track_turn("t-1", TurnOrigin.USER, started=True)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-block", turn_id="t-1"
+    )
+    await goal.turn_ended(_turn_end("t-1"))
+    # The revisit turn is registered when it starts, before any snapshot
+    # observes it.
+    goal.note_revisit_turn("t-revisit", goal_id)
+
+    # Do: the user resumes the goal while the revisit turn runs, and the
+    # turn is first observed with started=True.
+    await _set_goal(goal, status="active")
+    assert goal.goal is not None and goal.goal.status is GoalStatus.ACTIVE
+    await goal.track_turn("t-revisit", TurnOrigin.CONTINUATION, started=True)
+
+    # Assert: the revisit turn binds (the goal is ACTIVE) but is not counted
+    assert goal.bound("t-revisit")
+    assert goal.store.accounting.continuations == 0
+
+    # Do: a real continuation starts
+    await goal.continuation_started("t-next", notice_id="notice-1")
+
+    # Assert: its notice is continuation number 1, not 2
+    assert goal.store.accounting.continuations == 1
+    continued = [
+        notice for notice in hooks.notices if notice.detail.event == "continued"
+    ]
+    assert [notice.detail.continuation for notice in continued] == [1]
+
+    # Do: a normal (non-revisit) turn first seen with started=True
+    await goal.track_turn("t-normal", TurnOrigin.CONTINUATION, started=True)
+
+    # Assert: it still counts as a continuation
+    assert goal.store.accounting.continuations == 2
+
+
+@pytest.mark.asyncio
+async def test_a_self_resume_that_lands_budget_limited_shows_the_stop_notice(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal blocked in a turn that has ended, its token budget
+    already reached, and a later turn that tries to self-resume it.
+    *Do*: The model self-resumes; the turn ends.
+    *Assert*: The transcript shows the budget stop, not a "Goal resumed":
+    the transition resumed nothing, and no allowance is spent.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going", tokenBudget=100)
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-1", turn_id="t-1"
+    )
+    await goal.turn_ended(_turn_end("t-1"))
+    # The goal's counters are already past its budget.
+    await goal.store.update(
+        lambda current, accounting: (
+            current.model_copy(update={"tokens_used": 150})
+            if current is not None
+            else current,
+            accounting,
+        )
+    )
+    hooks.notices.clear()
+    hooks.notice_turns.clear()
+    # A later turn tries the self-resume (unbound like a revisit turn).
+    await goal.track_turn("t-2", TurnOrigin.CONTINUATION, started=True)
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-2"
+    )
+    await goal.turn_ended(_turn_end("t-2"))
+    await goal.flush_notices()
+
+    # Assert
+    assert [notice.detail.event for notice in hooks.notices] == ["budget_limited"]
+    [notice] = hooks.notices
+    assert notice.message == "Goal stopped: token budget reached"
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BUDGET_LIMITED
+    assert goal.store.accounting.agent_resumes_used == 0
+
+
+@pytest.mark.asyncio
+async def test_a_block_then_over_budget_resume_in_one_turn_shows_one_coherent_stop(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A running turn whose model blocks its goal, with the
+    goal's budget already reached, and then tries to resume it in the same
+    turn.
+    *Do*: End the turn.
+    *Assert*: One coherent stop notice — the budget stop — and no
+    contradictory "blocked"-then-"resumed" pair.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going", tokenBudget=100)
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-1", turn_id="t-1"
+    )
+    # The goal's counters are already past its budget.
+    await goal.store.update(
+        lambda current, accounting: (
+            current.model_copy(update={"tokens_used": 150})
+            if current is not None
+            else current,
+            accounting,
+        )
+    )
+    await goal.flush_notices()
+    hooks.notices.clear()
+    hooks.notice_turns.clear()
+
+    # Do
+    await goal.controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="c-2", turn_id="t-1"
+    )
+    await goal.turn_ended(_turn_end("t-1"))
+    await goal.flush_notices()
+
+    # Assert
+    assert [notice.detail.event for notice in hooks.notices] == ["budget_limited"]
+    [notice] = hooks.notices
+    assert notice.message == "Goal stopped: token budget reached"
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BUDGET_LIMITED
 
 
 def _message(

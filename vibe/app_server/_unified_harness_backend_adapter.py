@@ -294,6 +294,7 @@ from vibe.app_server._goal_engine import (
     TurnOrigin,
     continuation_message,
     count_tools,
+    revisit_message,
 )
 from vibe.app_server._goal_notice_store import (
     GOAL_NOTICES_FILENAME,
@@ -302,7 +303,11 @@ from vibe.app_server._goal_notice_store import (
     read_stored_goal_notices,
     with_goal_notices,
 )
-from vibe.app_server._goal_notices import GOAL_CONTINUATION_ID_PREFIX, GoalNotice
+from vibe.app_server._goal_notices import (
+    GOAL_CONTINUATION_ID_PREFIX,
+    GOAL_REVISIT_ID_PREFIX,
+    GoalNotice,
+)
 from vibe.app_server._goal_state import GoalError
 from vibe.app_server._goal_store import read_stored_goal
 from vibe.app_server._harness_errors import (
@@ -935,6 +940,7 @@ from vibe.app_server.models import (
     GenericEffectDetail,
     GoalNoticeDetail,
     GoalStatus,
+    GoalStatusReason,
     IdleSessionStatus as VibeIdleSessionStatus,
     ImageContentBlock,
     JsonPatchOperation,
@@ -12667,6 +12673,7 @@ class _UnifiedScheduledLoopsAdapter(_UnifiedSessionPersistence):
                 if await self._try_fire_one_due_loop():
                     continue
                 await self._continue_goal_or_block()
+                await self._revisit_goal_or_skip()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -13118,6 +13125,103 @@ class _UnifiedScheduledLoopsAdapter(_UnifiedSessionPersistence):
             or self._open_callbacks
         )
 
+    @staticmethod
+    def _revisit_worthy_stop(goal: PublicGoal) -> bool:
+        """Whether the goal is in a stop the revisit injection runs for:
+        blocked, or paused by the model itself (a pause the user asked for
+        never revisits — explicit user control stays absolute).
+        """
+        return goal.status is GoalStatus.BLOCKED or (
+            goal.status is GoalStatus.PAUSED
+            and goal.status_reason is GoalStatusReason.MODEL
+        )
+
+    async def _revisit_goal_if_idle(self) -> None:
+        """Start the stopped goal's revisit turn when nothing else should run.
+
+        Gates mirror the continuation's, except the goal must be stopped
+        (blocked, or paused by the model itself) with a queued revisit
+        request that still matches its (goal_id, revision): resumed,
+        replaced or cleared since the enqueue, the revisit stands down.
+        The self-resume allowance is re-checked again at injection
+        start, inside ``_start_goal_revisit``.
+        """
+        request = self._revisit_request_if_idle()
+        if request is None:
+            return
+        goal, reason = request
+        await self._unlock_active_model()
+        model = self._context.config_orchestrator.config.get_active_model()
+        if model.requires is not None:
+            # As for a continuation, a model the plan cannot run starts
+            # nothing; the goal is already stopped, so its durable notice
+            # stands and the revisit waits for a model that can run.
+            return
+        try:
+            await self._start_goal_revisit(goal, reason)
+        except SessionBackendError as exc:
+            # Lost a race with a user turn: the claim stays marked, so at
+            # most one revisit fires per stop transition; the durable
+            # stop notice stands.
+            if exc.code is not ProtocolErrorCode.CONFLICT:
+                raise
+
+    def _revisit_request_if_idle(self) -> tuple[PublicGoal, GoalStatusReason] | None:
+        """The stopped goal whose revisit may fire now, or ``None`` to stand down.
+
+        The queued request must still match the goal's (goal_id, revision)
+        and the goal must still be in a revisit-worthy stop (blocked, or
+        paused by the model itself); no user work may wait, the session must
+        not be archived, the event stream must be attached (goal accounting
+        follows it), no turn may be unaccounted for, and the self-resume
+        allowance must remain — read fresh: a doomed invitation (spent
+        allowance, or the allowance off at 0) is never injected, the durable
+        stop notice is the loudness channel.
+        """
+        if not self._context.config_orchestrator.config.goal_block_revisit:
+            return None
+        pending = self._goal.pending_revisit()
+        if pending is None:
+            return None
+        goal_id, revision, reason = pending
+        goal = self._goal.goal
+        if (
+            goal is None
+            or goal.goal_id != goal_id
+            or goal.revision != revision
+            or not self._revisit_worthy_stop(goal)
+        ):
+            return None
+        if (
+            self._user_work_waiting()
+            or metadata_archived_at_ms(self._metadata)
+            or not self._events_subscribed
+            or self._goal_clock.turns
+        ):
+            return None
+        if (
+            self._goal.store.accounting.agent_resumes_used
+            >= self._context.config_orchestrator.config.goal_max_agent_resumes
+        ):
+            return None
+        return goal, reason
+
+    async def _revisit_goal_or_skip(self) -> None:
+        """Run the idle revisit check; a failure is logged, never escalated.
+
+        A failure before the claim is logged and retried at the next idle
+        tick (the queued request is still pending); a failure after the
+        claim is logged only — the claim already consumed the request, so
+        the durable stop notice stands. The goal is already stopped either
+        way.
+        """
+        try:
+            await self._revisit_goal_if_idle()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Goal revisit failed", exc_info=exc)
+
     async def _start_goal_continuation(self, goal: PublicGoal) -> None:
         self._require_no_session_rewrite()
         # A continuation runs on what the session runs on, so it waits, as a
@@ -13140,7 +13244,14 @@ class _UnifiedScheduledLoopsAdapter(_UnifiedSessionPersistence):
             message_id = f"{GOAL_CONTINUATION_ID_PREFIX}{uuid4()}"
             params = TurnStartParams(
                 session_id=self.session_id,
-                message=[TextContentBlock(text=continuation_message(current))],
+                message=[
+                    TextContentBlock(
+                        text=continuation_message(
+                            current,
+                            prompt=self._context.config_orchestrator.config.goal_continuation_prompt,
+                        )
+                    )
+                ],
                 # Model-visible, never a user bubble.
                 injected=True,
                 # The anchor a rewind to the turn's notice cuts at.
@@ -13201,6 +13312,149 @@ class _UnifiedScheduledLoopsAdapter(_UnifiedSessionPersistence):
         ):
             return None
         return current
+
+    async def _start_goal_revisit(
+        self, goal: PublicGoal, reason: GoalStatusReason
+    ) -> None:
+        """Start the stopped goal's revisit turn, mirroring a continuation.
+
+        The revisit turn is unbound while the goal is stopped (``bind_turn``
+        requires ACTIVE — blocked or paused alike) and is never charged or
+        noticed while it stays stopped: unlike a continuation,
+        ``continuation_started`` is not called. When a resume lands while
+        the turn runs, the turn binds (the goal is ACTIVE again) and is
+        charged for its whole turn (usage cumulative since turn start) at
+        end_turn, like a model-created goal's turn. The interrupt tail keeps
+        the turn only while the goal is still the stopped one the revisit
+        was injected for, or while the turn's own self-resume brought it
+        back.
+        """
+        self._require_no_session_rewrite()
+        # A revisit runs on what the session runs on, so it waits, as a
+        # continuation does, for what decides the default, and pins it.
+        await self._wait_for_first_turn_fetches()
+        await self._unlock_active_model()
+        await self._require_runnable_model_once_loaded()
+        await self._wait_for_cold_integrations()
+        async with self._archive_gate:
+            if self._revisit_target(goal) is None:
+                return
+            # Pinned only once the revisit is due: a session that follows
+            # the default must not stick to a model no turn ran on.
+            if await self._pin_session_model_choice():
+                self._runtime_unannounced = True
+            # The pin yields too: a resume, replace, clear or prompt made
+            # meanwhile wins.
+            if self._revisit_target(goal) is None:
+                return
+            self._check_turn_start("goal")
+            await self._deliver_pending_context_notes()
+            self._announce_first_use()
+            was_ephemeral = bool(getattr(self._session, "ephemeral", True))
+            async with self._turn_starts.admit():
+                # A `!` command started meanwhile goes first; its end wakes
+                # the revisit again.
+                if self._running_shells:
+                    return
+                # Re-validated once more under the admission gate. The
+                # allowance is re-checked at injection start, read fresh,
+                # and the request is claimed before the turn starts: at
+                # most one injection per (goal_id, revision) wins the race.
+                current = self._revisit_target(goal)
+                if current is None:
+                    return
+                max_resumes = (
+                    self._context.config_orchestrator.config.goal_max_agent_resumes
+                )
+                resumes_used = self._goal.store.accounting.agent_resumes_used
+                if resumes_used >= max_resumes:
+                    return
+                if not await self._goal.claim_revisit(
+                    current.goal_id, current.revision
+                ):
+                    return
+                message_id = f"{GOAL_REVISIT_ID_PREFIX}{uuid4()}"
+                params = TurnStartParams(
+                    session_id=self.session_id,
+                    message=[
+                        TextContentBlock(
+                            text=revisit_message(
+                                current,
+                                reason=reason.value,
+                                max_resumes=max_resumes,
+                                resumes_used=resumes_used,
+                                prompt=(
+                                    self._context.config_orchestrator.config.goal_block_revisit_prompt
+                                ),
+                            )
+                        )
+                    ],
+                    # Model-visible, never a user bubble.
+                    injected=True,
+                    # The anchor a rewind to the turn's message cuts at.
+                    client_user_message_id=message_id,
+                )
+                result = await harness_call(self._commands.start_turn(params))
+        turn_id = result.response.id
+        self._host_turn_origins[turn_id] = TurnOrigin.CONTINUATION
+        self._goal.note_revisit_turn(turn_id, goal.goal_id)
+        await self._after_server_activity(was_ephemeral=was_ephemeral)
+        if result.after_response is not None:
+            result.after_response()
+        if not self._revisit_still_wanted(goal, turn_id):
+            # The goal moved on while the turn was starting (a user
+            # resumed, replaced or cleared it, or it stopped again at a new
+            # revision): the injected turn works for nothing. The revisit
+            # turn's own self-resume is the exception — the goal went
+            # ACTIVE again because of this turn, so the turn is wanted
+            # (and binds once observed, so it is charged).
+            await self._interrupt_unwanted_continuation(turn_id)
+
+    def _revisit_target(self, goal: PublicGoal) -> PublicGoal | None:
+        """The stopped goal a revisit would run for now, or ``None`` to stand down.
+
+        Read again after every wait: the session may have been archived, the
+        user may have queued a prompt, which goes first, or resumed, replaced
+        or cleared the goal. A `!` command the user runs goes first too
+        (checked again once admitted): its end wakes the revisit again. The
+        at-most-one race itself is decided by ``claim_revisit``, not here.
+        """
+        if (
+            metadata_archived_at_ms(self._metadata)
+            or self._user_work_waiting()
+            or self._running_shells
+        ):
+            return None
+        current = self._goal.goal
+        if (
+            current is None
+            or current.goal_id != goal.goal_id
+            or current.revision != goal.revision
+            or not self._revisit_worthy_stop(current)
+        ):
+            return None
+        return current
+
+    def _revisit_still_wanted(self, goal: PublicGoal, turn_id: str) -> bool:
+        """Whether the revisit turn ``turn_id`` still has a wanted goal.
+
+        The claim has already consumed the queued request, so this reads
+        only the goal: unchanged at the claimed (goal_id, revision) and
+        still in a revisit-worthy stop, the turn is wanted, though unbound
+        by design. The goal moved on (resumed, replaced, cleared or stopped
+        again at a new revision) while the turn was starting: the turn is
+        wanted only when its own change brought the goal back to ACTIVE —
+        the revisit turn's self-resume, told apart by the turn id a user
+        resume carries none of.
+        """
+        current = self._goal.goal
+        if current is None or current.goal_id != goal.goal_id:
+            return False
+        if current.revision == goal.revision:
+            return self._revisit_worthy_stop(current)
+        return current.status is GoalStatus.ACTIVE and self._goal.resumed_by_turn(
+            turn_id, current.goal_id, current.revision
+        )
 
     async def _dispatch_scheduled_loops(
         self, method: str, raw_params: dict[str, Any]
@@ -15140,6 +15394,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             available=lambda: self._scheduled_loops_enabled and not self._closed,
             max_token_budget=lambda: (
                 self._context.config_orchestrator.config.max_goal_token_budget
+            ),
+            max_agent_resumes=lambda: (
+                self._context.config_orchestrator.config.goal_max_agent_resumes
             ),
             cost_budget_available=lambda: self._goal_rates(self.session_id).priced,
             persistent=self._persists_to_disk,

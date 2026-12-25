@@ -68,6 +68,9 @@ class GoalAccounting(BaseModel):
     no_progress_streak: int = 0
     failure_streak: int = 0
     continuations: int = 0
+    # Model self-resumes spent since the user last resumed, replaced or
+    # created the goal; the allowance is goal_max_agent_resumes minus this.
+    agent_resumes_used: int = 0
     # Milliseconds charged but not yet a whole second of ``time_used_seconds``,
     # carried to the next charge so short turns add up instead of being dropped.
     time_remainder_ms: int = 0

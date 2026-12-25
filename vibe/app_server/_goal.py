@@ -90,6 +90,10 @@ class GoalHost(Protocol):
         """``max_goal_token_budget``, read per call so ``/config`` applies."""
         ...
 
+    def max_agent_resumes(self) -> int:
+        """``goal_max_agent_resumes``, read per call so ``/config`` applies."""
+        ...
+
     def cost_budget_available(self) -> bool:
         """Whether the session model has prices, so a cost budget can apply."""
         ...
@@ -124,8 +128,13 @@ class UpdateGoalArgs(BaseModel):
             "remains. blocked: the same blocker stopped progress for 3 goal turns "
             "in a row, counting the turn that started the goal, and only the user "
             "or an external change can lift it; after "
-            "the user resumes a blocked goal, the count starts again. paused: only "
-            "when the user explicitly asked to pause the goal."
+            "the user resumes a blocked goal, the count starts again. paused: when "
+            "the user explicitly asked to pause the goal, or when you pause it "
+            "yourself, which earns a revisit invitation within the self-resume "
+            "allowance. active: resume the "
+            "goal yourself after a block or a pause that is not the user's, within "
+            "the self-resume allowance; when the allowance is spent, only the user "
+            "can resume."
         )
     )
 
@@ -171,9 +180,13 @@ UPDATE_GOAL_TOOL_DESCRIPTION = (
     "external change can lift it; once that holds, mark it blocked instead of "
     "reporting the blocker again. After the user resumes a blocked goal, the "
     "count starts again. Never mark it blocked only because the work is hard, "
-    "slow, uncertain or would benefit from clarification. Pause it only when the "
-    "user explicitly asked, then stop working on the goal. Resuming the goal and "
-    "its budget and usage limits belong to the user and to Vibe."
+    "slow, uncertain or would benefit from clarification. Pause it when the "
+    "user explicitly asked, then stop working on the goal; a pause you make "
+    "yourself is allowed too and earns a revisit invitation within the "
+    "self-resume allowance. After a block, or a pause that is not the user's, you may resume the goal yourself: call "
+    'update_goal with status "active", within the self-resume allowance; when '
+    "the allowance is spent, only the user can resume. The goal's budget and "
+    "usage limits belong to the user and to Vibe."
 )
 
 _COMPLETION_REPORT = (
@@ -287,8 +300,14 @@ class GoalController:
             elif goal.status is GoalStatus.ACTIVE and current.status is not (
                 GoalStatus.ACTIVE
             ):
+                # A user resume restarts the block count and the model's
+                # self-resume allowance.
                 accounting = accounting.model_copy(
-                    update={"no_progress_streak": 0, "failure_streak": 0}
+                    update={
+                        "no_progress_streak": 0,
+                        "failure_streak": 0,
+                        "agent_resumes_used": 0,
+                    }
                 )
             # Adding or removing a cost budget changes whether unpriced usage
             # alone shows as a cost.
@@ -420,7 +439,13 @@ class GoalController:
                     turn_id=turn_id,
                 )
             )
-            return goal, GoalAccounting()
+            # A model-sourced create carries the spent self-resume allowance
+            # over: only the user's resume, replace or create resets it, so a
+            # false complete cannot farm a fresh allowance. Everything else
+            # about the accounting stays fresh.
+            return goal, GoalAccounting(
+                agent_resumes_used=accounting.agent_resumes_used
+            )
 
         # A new goal has no turn charged yet: the stored goal is the live one.
         result = await self._store.mutate(
@@ -447,14 +472,50 @@ class GoalController:
                 raise GoalError("invalid", "There is no goal to update.")
             if args.status == "complete":
                 _require_current_objective(current, accounting, turn_id)
-            goal = apply_model_status(current, args.status, now_ms=now_ms())
+            # Budgets are checked against the running turns too, as the
+            # user's resume path does; their charge stays for turn end, so
+            # the stored counters are restored on the result below.
+            counted = with_running_turns(current, accounting)
+            assert counted is not None, "current is not None"
+            goal = apply_model_status(
+                counted,
+                args.status,
+                now_ms=now_ms(),
+                agent_resumes_used=accounting.agent_resumes_used,
+                max_agent_resumes=self._host.max_agent_resumes(),
+            )
+            if goal.goal_id == current.goal_id:
+                goal = goal.model_copy(
+                    update={
+                        "tokens_used": current.tokens_used,
+                        "time_used_seconds": current.time_used_seconds,
+                        "cost": current.cost,
+                    }
+                )
             live.append(with_running_turns(goal, accounting))
+            if goal == current:
+                # An active goal set active again is a no-op: no change is
+                # published and no resume allowance is spent.
+                return current, accounting
+            if args.status == "active" and goal.status is GoalStatus.ACTIVE:
+                # A self-resume that landed active spends one allowance unit
+                # and resets the no-progress/failure streaks like a user
+                # resume; one that landed budget-limited again spends no
+                # allowance and resets nothing.
+                accounting = accounting.model_copy(
+                    update={
+                        "agent_resumes_used": accounting.agent_resumes_used + 1,
+                        "no_progress_streak": 0,
+                        "failure_streak": 0,
+                    }
+                )
             changes.append(
                 GoalChange(
                     source="model",
                     action=_MODEL_ACTIONS[args.status],
                     previous=current,
                     goal=goal,
+                    turn_id=turn_id,
                 )
             )
             return goal, accounting
@@ -483,11 +544,9 @@ class GoalController:
             )
 
 
-_MODEL_ACTIONS: dict[ModelGoalStatus, Literal["complete", "block", "pause"]] = {
-    "complete": "complete",
-    "blocked": "block",
-    "paused": "pause",
-}
+_MODEL_ACTIONS: dict[
+    ModelGoalStatus, Literal["complete", "block", "pause", "resume"]
+] = {"complete": "complete", "blocked": "block", "paused": "pause", "active": "resume"}
 
 
 def _user_action(

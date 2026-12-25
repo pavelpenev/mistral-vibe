@@ -1818,6 +1818,42 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "gets this one. Unset allows any budget, and a goal without a budget."
         ),
     )
+    goal_max_agent_resumes: Annotated[int, WithReplaceMerge()] = Field(
+        default=3,
+        ge=0,
+        description=(
+            "How many times the model may resume its own goal after a block or "
+            "a pause that is not the user's, before the user must resume it. "
+            "The count resets when the user resumes, replaces or creates the "
+            "goal. 0 turns self-resume off."
+        ),
+    )
+    goal_continuation_prompt: Annotated[str, WithReplaceMerge()] = Field(
+        default="",
+        description=(
+            "Custom text for the goal continuation message; empty uses the "
+            "built-in text. Supports the {objective}, {revision} and {usage} "
+            "placeholders; any other braces pass through verbatim. Unified "
+            "harness only."
+        ),
+    )
+    goal_block_revisit_prompt: Annotated[str, WithReplaceMerge()] = Field(
+        default="",
+        description=(
+            "Custom text for the block-revisit message injected when a goal "
+            "blocks; empty uses the built-in text. Supports the {reason} and "
+            "{remaining} placeholders; any other braces pass through "
+            "verbatim. Unified harness only."
+        ),
+    )
+    goal_block_revisit: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True,
+        description=(
+            "Whether a blocked goal gets an automatic revisit prompt at the "
+            "next idle moment, while self-resume allowance remains. Unified "
+            "harness only."
+        ),
+    )
     api_stream_idle_timeout: Annotated[float, WithReplaceMerge()] = Field(
         default=DEFAULT_API_STREAM_IDLE_TIMEOUT,
         ge=0,

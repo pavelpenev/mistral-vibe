@@ -38,6 +38,7 @@ _SESSION_ID = "session-1"
 class FakeGoalHost:
     available: bool = True
     max_budget: int | None = None
+    max_resumes: int = 3
     priced: bool = True
     changes: list[GoalChange] = field(default_factory=list)
 
@@ -50,6 +51,9 @@ class FakeGoalHost:
 
     def max_token_budget(self) -> int | None:
         return self.max_budget
+
+    def max_agent_resumes(self) -> int:
+        return self.max_resumes
 
     def cost_budget_available(self) -> bool:
         return self.priced
@@ -386,6 +390,253 @@ async def test_completing_asks_the_model_for_a_final_report(tmp_path: Path) -> N
     assert "the tokens and time used" in result.instructions
     assert "cost budget" in result.instructions
     assert host.changes[-1].source == "model"
+
+
+@pytest.mark.asyncio
+async def test_a_model_self_resume_spends_one_allowance_unit(tmp_path: Path) -> None:
+    # Prepare
+    controller, host, store = _controller(tmp_path)
+    await _set(controller, objective="Goal")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+
+    # Do
+    result = await controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="call-2", turn_id="turn-1"
+    )
+
+    # Assert
+    assert result.goal is not None and result.goal.status is GoalStatus.ACTIVE
+    assert store.accounting.agent_resumes_used == 1
+    change = host.changes[-1]
+    assert change.action == "resume"
+    assert change.turn_id == "turn-1"
+
+
+@pytest.mark.asyncio
+async def test_a_model_self_resume_never_resets_the_allowance(tmp_path: Path) -> None:
+    # Prepare: one self-resume already spent
+    controller, _host, store = _controller(tmp_path)
+    await _set(controller, objective="Goal")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+    await controller.run_tool("update_goal", {"status": "active"}, call_id="call-2")
+
+    # Do: block and resume again
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-3")
+    await controller.run_tool("update_goal", {"status": "active"}, call_id="call-4")
+
+    # Assert
+    assert store.accounting.agent_resumes_used == 2
+
+
+@pytest.mark.asyncio
+async def test_a_self_resume_is_rejected_once_the_allowance_is_spent(
+    tmp_path: Path,
+) -> None:
+    # Prepare
+    controller, host, store = _controller(tmp_path)
+    host.max_resumes = 1
+    await _set(controller, objective="Goal")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+    await controller.run_tool("update_goal", {"status": "active"}, call_id="call-2")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-3")
+
+    # Do / Assert
+    with pytest.raises(GoalError, match="allowance"):
+        await controller.run_tool("update_goal", {"status": "active"}, call_id="call-4")
+    assert store.accounting.agent_resumes_used == 1
+
+
+@pytest.mark.asyncio
+async def test_a_model_create_carries_the_spent_allowance_over(tmp_path: Path) -> None:
+    # Prepare: the model spent its whole allowance, then (falsely) completed
+    # the goal, which unblocks a model create past the unfinished-goal gate.
+    controller, host, store = _controller(tmp_path)
+    host.max_resumes = 1
+    await _set(controller, objective="Goal")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+    await controller.run_tool("update_goal", {"status": "active"}, call_id="call-2")
+    assert store.accounting.agent_resumes_used == 1
+    await controller.run_tool("update_goal", {"status": "complete"}, call_id="call-3")
+
+    # Do: the model creates a new goal
+    await controller.run_tool("create_goal", {"objective": "Another"}, call_id="call-4")
+
+    # Assert: the spent allowance carries over — a false complete cannot farm
+    # a fresh one — so the new goal's self-resume is rejected.
+    assert store.accounting.agent_resumes_used == 1
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-5")
+    with pytest.raises(GoalError, match="allowance"):
+        await controller.run_tool("update_goal", {"status": "active"}, call_id="call-6")
+
+
+@pytest.mark.asyncio
+async def test_a_user_replace_after_a_model_create_still_resets_the_allowance(
+    tmp_path: Path,
+) -> None:
+    # Prepare: the model spent its allowance, completed, and created a new
+    # goal that carries the spent allowance over.
+    controller, host, store = _controller(tmp_path)
+    host.max_resumes = 1
+    await _set(controller, objective="Goal")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+    await controller.run_tool("update_goal", {"status": "active"}, call_id="call-2")
+    await controller.run_tool("update_goal", {"status": "complete"}, call_id="call-3")
+    await controller.run_tool("create_goal", {"objective": "Another"}, call_id="call-4")
+    assert store.accounting.agent_resumes_used == 1
+
+    # Do: the user replaces the goal
+    await _set(controller, objective="User goal", replace=True)
+
+    # Assert: the user path keeps its full reset.
+    assert store.accounting.agent_resumes_used == 0
+
+
+@pytest.mark.asyncio
+async def test_setting_an_active_goal_active_again_spends_nothing(
+    tmp_path: Path,
+) -> None:
+    # Prepare
+    controller, host, store = _controller(tmp_path)
+    await _set(controller, objective="Goal")
+    published = len(host.changes)
+
+    # Do
+    result = await controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="call-1"
+    )
+
+    # Assert
+    assert result.goal is not None and result.goal.status is GoalStatus.ACTIVE
+    assert store.accounting.agent_resumes_used == 0
+    # No change is published for a no-op.
+    assert len(host.changes) == published
+
+
+@pytest.mark.asyncio
+async def test_a_model_self_resume_honors_running_turn_usage_against_the_budget(
+    tmp_path: Path,
+) -> None:
+    # Prepare: a blocked goal whose running turn has already spent past its budget
+    controller, _host, store = _controller(tmp_path)
+    created = await _set(controller, objective="Goal", tokenBudget=1000)
+    goal_id = created.goal.goal_id
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+    await store.update(
+        lambda goal, accounting: (
+            goal,
+            accounting.model_copy(
+                update={
+                    "turns": {
+                        "t-1": GoalTurn(
+                            goal_id=goal_id, objective_revision=1, tokens=1200
+                        )
+                    }
+                }
+            ),
+        )
+    )
+
+    # Do
+    result = await controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="call-2"
+    )
+
+    # Assert: the running usage crossed the budget, so the self-resume lands
+    # budget-limited again instead of active — the user's resume path does
+    # the same against the running-turn projection. No allowance is spent.
+    assert result.goal is not None and result.goal.status is GoalStatus.BUDGET_LIMITED
+    assert store.accounting.agent_resumes_used == 0
+    # The stored counters stay raw; the running turn is charged at turn end.
+    assert store.goal is not None and store.goal.tokens_used == 0
+
+
+@pytest.mark.asyncio
+async def test_a_model_self_resume_resets_the_streaks_like_a_user_resume_resets(
+    tmp_path: Path,
+) -> None:
+    # Prepare: a goal blocked by the engine's no-progress streak
+    controller, _host, store = _controller(tmp_path)
+    await _set(controller, objective="Goal")
+    await store.update(
+        lambda goal, accounting: (
+            goal.model_copy(
+                update={
+                    "status": GoalStatus.BLOCKED,
+                    "status_reason": GoalStatusReason.NO_PROGRESS,
+                    "revision": goal.revision + 1,
+                }
+            )
+            if goal is not None
+            else goal,
+            accounting.model_copy(
+                update={"no_progress_streak": 3, "failure_streak": 2}
+            ),
+        )
+    )
+
+    # Do: the model self-resumes
+    await controller.run_tool(
+        "update_goal", {"status": "active"}, call_id="call-1", turn_id="turn-1"
+    )
+
+    # Assert: the self-resume spends one allowance unit and resets the
+    # streaks like a user resume does, bounded by the allowance.
+    assert store.goal is not None and store.goal.status is GoalStatus.ACTIVE
+    assert store.accounting.no_progress_streak == 0
+    assert store.accounting.failure_streak == 0
+    assert store.accounting.agent_resumes_used == 1
+
+    # Do: block again with fresh streaks, then the user resumes the goal
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-2")
+    await store.update(
+        lambda goal, accounting: (
+            goal,
+            accounting.model_copy(
+                update={"no_progress_streak": 3, "failure_streak": 2}
+            ),
+        )
+    )
+    await _set(controller, status="active")
+
+    # Assert: the user's resume resets the streaks (and the allowance).
+    assert store.accounting.no_progress_streak == 0
+    assert store.accounting.failure_streak == 0
+    assert store.accounting.agent_resumes_used == 0
+
+
+@pytest.mark.asyncio
+async def test_a_user_resume_resets_the_model_resume_allowance(tmp_path: Path) -> None:
+    # Prepare: the model spent one self-resume, then the user paused
+    controller, _host, store = _controller(tmp_path)
+    await _set(controller, objective="Goal")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+    await controller.run_tool("update_goal", {"status": "active"}, call_id="call-2")
+    assert store.accounting.agent_resumes_used == 1
+    await _set(controller, status="paused")
+
+    # Do: the user resumes the goal
+    await _set(controller, status="active")
+
+    # Assert
+    assert store.accounting.agent_resumes_used == 0
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_goal_resets_the_model_resume_allowance(
+    tmp_path: Path,
+) -> None:
+    # Prepare: the model spent one self-resume
+    controller, _host, store = _controller(tmp_path)
+    await _set(controller, objective="Goal")
+    await controller.run_tool("update_goal", {"status": "blocked"}, call_id="call-1")
+    await controller.run_tool("update_goal", {"status": "active"}, call_id="call-2")
+    assert store.accounting.agent_resumes_used == 1
+
+    # Do
+    await _set(controller, objective="Another goal", replace=True)
+
+    # Assert
+    assert store.accounting.agent_resumes_used == 0
 
 
 @pytest.mark.parametrize(

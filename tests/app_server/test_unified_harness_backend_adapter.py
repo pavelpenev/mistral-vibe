@@ -58136,3 +58136,765 @@ async def test_a_failed_start_leaves_a_waiting_send_waiting_for_the_pace(
     wake.set()
     await asyncio.wait_for(waiter, timeout=1)
     await host.shutdown()
+
+
+# --- C3 block-revisit injection (chunk 4b) -----------------------------------
+
+
+async def _a_revisit_backend(tmp_path: Path, **config_kwargs: Any) -> tuple[Any, Any]:
+    """A started backend whose goal the model blocked, revisit request queued."""
+    host = _harness_backend_host(
+        build_test_vibe_config(
+            session_logging=SessionLoggingConfig(
+                enabled=True, save_dir=str(tmp_path / "sessions")
+            ),
+            **config_kwargs,
+        )
+    )
+    started = await host.start(SessionStartParams(agent_config=SessionOptions()))
+    backend = cast(Any, started.backend)
+    await backend._goal.controller.dispatch(
+        "goal/set", {"sessionId": backend.session_id, "objective": "Keep going"}
+    )
+    await backend._goal.controller.run_tool(
+        "update_goal", {"status": "blocked"}, call_id="c-block"
+    )
+    return host, backend
+
+
+async def _a_paused_revisit_backend(
+    tmp_path: Path, **config_kwargs: Any
+) -> tuple[Any, Any]:
+    """A started backend whose goal the model paused, revisit request queued."""
+    host = _harness_backend_host(
+        build_test_vibe_config(
+            session_logging=SessionLoggingConfig(
+                enabled=True, save_dir=str(tmp_path / "sessions")
+            ),
+            **config_kwargs,
+        )
+    )
+    started = await host.start(SessionStartParams(agent_config=SessionOptions()))
+    backend = cast(Any, started.backend)
+    await backend._goal.controller.dispatch(
+        "goal/set", {"sessionId": backend.session_id, "objective": "Keep going"}
+    )
+    await backend._goal.controller.run_tool(
+        "update_goal", {"status": "paused"}, call_id="c-pause"
+    )
+    return host, backend
+
+
+def _spy_start_turn(backend: Any, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Record every turn the runtime is asked to start."""
+    started_turns: list[Any] = []
+
+    async def record(params: Any) -> Any:
+        started_turns.append(params)
+        turn = SimpleNamespace(
+            id=f"turn-{len(started_turns)}", session_id=backend.session_id, started_at=0
+        )
+        return SimpleNamespace(
+            response=SimpleNamespace(turn=turn, last_event_id=0),
+            after_response=None,
+            on_response_abandoned=None,
+        )
+
+    monkeypatch.setattr(backend._session, "start_turn", record)
+    return started_turns
+
+
+def _revisit_texts(started_turns: list[Any]) -> list[str]:
+    """The texts of the started turns carrying the built-in revisit message."""
+    return [
+        block.text
+        for params in started_turns
+        for block in params.message
+        if "now blocked (reason:" in block.text
+    ]
+
+
+def _spy_claims(backend: Any, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Log every claim_revisit verdict, in the order the ticks made them."""
+    claims: list[bool] = []
+    original = backend._goal.claim_revisit
+
+    async def spy(goal_id: str, revision: int) -> bool:
+        won = await original(goal_id, revision)
+        claims.append(won)
+        return won
+
+    monkeypatch.setattr(backend._goal, "claim_revisit", spy)
+    return claims
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_goal_gets_one_revisit_turn_at_the_next_idle_moment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A goal the model blocked, its revisit request queued.
+    *Do*: Run the idle revisit check twice.
+    *Assert*: Exactly one injected revisit turn starts, carrying the built-in
+    text with the model reason and the full allowance, anchored under the
+    revisit message-id prefix and marked as a continuation origin; the second
+    tick starts nothing — at most one revisit per block transition.
+    """
+    from vibe.app_server._goal_notices import GOAL_REVISIT_ID_PREFIX
+
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+        await backend._revisit_goal_if_idle()
+
+        [params] = started_turns
+        assert params.injected is True
+        assert params.client_user_message_id.startswith(GOAL_REVISIT_ID_PREFIX)
+        [block] = params.message
+        assert block.text.startswith(
+            "Vibe note: the session goal is now blocked (reason: model)."
+        )
+        assert "You have 3 self-resume(s) left on this goal" in block.text
+        assert backend._host_turn_origins["turn-1"] is TurnOrigin.CONTINUATION
+        assert backend._goal.pending_revisit() is None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_model_paused_goal_gets_one_revisit_turn_at_the_next_idle_moment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A goal the model paused itself, its revisit request queued.
+    *Do*: Run the idle revisit check twice, then report the revisit turn's
+    start to the goal host.
+    *Assert*: Exactly one injected revisit turn starts, carrying the paused
+    built-in text with the model reason and the full allowance, anchored
+    under the revisit message-id prefix and marked as a continuation
+    origin; the turn is unbound while the goal is paused (``bind_turn``
+    requires ACTIVE); the second tick starts nothing — at most one revisit
+    per stop transition.
+    """
+    from vibe.app_server._goal_notices import GOAL_REVISIT_ID_PREFIX
+
+    host, backend = await _a_paused_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+        await backend._revisit_goal_if_idle()
+
+        [params] = started_turns
+        assert params.injected is True
+        assert params.client_user_message_id.startswith(GOAL_REVISIT_ID_PREFIX)
+        [block] = params.message
+        assert block.text.startswith(
+            "Vibe note: the session goal is now paused by you (reason: model)."
+        )
+        assert "You have 3 self-resume(s) left on this goal" in block.text
+        assert backend._host_turn_origins["turn-1"] is TurnOrigin.CONTINUATION
+        assert backend._goal.pending_revisit() is None
+        # The revisit turn stays unbound while the goal is paused.
+        await backend._goal.turn_started("turn-1", TurnOrigin.CONTINUATION)
+        assert not backend._goal.bound("turn-1")
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_revisit_turns_own_self_resume_keeps_the_turn_from_being_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal whose revisit turn is being started; the
+    model self-resumes inside it while the start path is still completing.
+    *Do*: Start the revisit.
+    *Assert*: The started turn is not interrupted: the goal went ACTIVE
+    again because of this turn's own update_goal, so the turn is wanted.
+    """
+    # Prepare
+    host, backend = await _a_revisit_backend(tmp_path)
+    interrupted: list[str] = []
+
+    async def start_turn(_params: Any) -> Any:
+        return SimpleNamespace(
+            response=SimpleNamespace(id="t-revisit"), after_response=None
+        )
+
+    async def interrupt_turn(params: Any) -> Any:
+        interrupted.append(params.expected_turn_id)
+        return SimpleNamespace(response=None)
+
+    async def self_resume_during_start(**_kwargs: Any) -> None:
+        # The model's own update_goal inside the revisit turn, while the
+        # start path is still completing.
+        await backend._goal.controller.run_tool(
+            "update_goal", {"status": "active"}, call_id="c-self", turn_id="t-revisit"
+        )
+
+    monkeypatch.setattr(backend._commands, "start_turn", start_turn)
+    monkeypatch.setattr(backend._commands, "interrupt_turn", interrupt_turn)
+    monkeypatch.setattr(backend, "_after_server_activity", self_resume_during_start)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        # Do
+        await backend._revisit_goal_if_idle()
+
+        # Assert
+        assert interrupted == []
+        goal = backend._goal.goal
+        assert goal is not None and goal.status is GoalStatus.ACTIVE
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_user_resume_during_the_revisit_start_still_interrupts_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal whose revisit turn is being started; the
+    user resumes the goal while the start path is still completing.
+    *Do*: Start the revisit.
+    *Assert*: The started turn is interrupted: a user resume at a new
+    revision is not the revisit turn's own self-resume.
+    """
+    # Prepare
+    host, backend = await _a_revisit_backend(tmp_path)
+    interrupted: list[str] = []
+
+    async def start_turn(_params: Any) -> Any:
+        return SimpleNamespace(
+            response=SimpleNamespace(id="t-revisit"), after_response=None
+        )
+
+    async def interrupt_turn(params: Any) -> Any:
+        interrupted.append(params.expected_turn_id)
+        return SimpleNamespace(response=None)
+
+    async def user_resume_during_start(**_kwargs: Any) -> None:
+        # The user's resume, while the start path is still completing: it
+        # carries no turn id of the revisit turn.
+        await backend._goal.controller.dispatch(
+            "goal/set", {"sessionId": backend.session_id, "status": "active"}
+        )
+
+    monkeypatch.setattr(backend._commands, "start_turn", start_turn)
+    monkeypatch.setattr(backend._commands, "interrupt_turn", interrupt_turn)
+    monkeypatch.setattr(backend, "_after_server_activity", user_resume_during_start)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        # Do
+        await backend._revisit_goal_if_idle()
+
+        # Assert
+        assert interrupted == ["t-revisit"]
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_no_revisit_starts_while_user_work_is_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued, and user
+    work waiting.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts and the request stays queued, unclaimed:
+    accepted user work goes first, and the revisit can fire once it drains.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: True)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.pending_revisit() is not None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_no_revisit_starts_while_a_goal_turn_has_not_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued, and a turn
+    the event stream has not seen end yet.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts: the turn's end decides whether the
+    revisit still applies.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    backend._goal_clock.start("t-1", 0)
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.pending_revisit() is not None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_no_revisit_starts_on_an_archived_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued, on a session
+    that has since been archived.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts on an archived session.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    now = datetime.now(UTC).isoformat()
+    backend._metadata = SessionMetadata(
+        session_id=backend.session_id,
+        start_time=now,
+        end_time=None,
+        git_commit=None,
+        git_branch=None,
+        environment={},
+        username="test",
+        archived_at=now,
+    )
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.pending_revisit() is not None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_goal_resumed_before_the_idle_moment_gets_no_revisit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued, then the
+    user resumes it before the idle moment.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts: the queued request no longer matches
+    the goal's (goal_id, revision).
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    await backend._goal.controller.dispatch(
+        "goal/set", {"sessionId": backend.session_id, "status": "active"}
+    )
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.goal.status is GoalStatus.ACTIVE
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_goal_replaced_before_the_idle_moment_gets_no_revisit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued, then the
+    user replaces it before the idle moment.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts for the replaced goal.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    await backend._goal.controller.dispatch(
+        "goal/set",
+        {
+            "sessionId": backend.session_id,
+            "objective": "A different goal",
+            "replace": True,
+        },
+    )
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.goal.objective == "A different goal"
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_revisit_off_switch_keeps_the_injection_from_firing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued, on a config
+    that turns the block revisit off.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts: the off-switch gates the idle path, and
+    the durable block notice remains the loudness channel.
+    """
+    host, backend = await _a_revisit_backend(tmp_path, goal_block_revisit=False)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.pending_revisit() is not None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_zero_resume_allowance_never_fires_a_revisit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal on a config whose self-resume allowance is
+    off (max 0).
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit request was ever queued and no revisit turn starts:
+    a doomed invitation is never injected.
+    """
+    host, backend = await _a_revisit_backend(tmp_path, goal_max_agent_resumes=0)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        assert backend._goal.pending_revisit() is None
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_allowance_spent_before_the_idle_moment_skips_the_revisit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued, then the
+    self-resume allowance spent before the idle moment.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts and the request is left unclaimed: a
+    doomed invitation is never injected, the durable block notice stands.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    await backend._goal.store.update(
+        lambda goal, accounting: (
+            goal,
+            accounting.model_copy(update={"agent_resumes_used": 3}),
+        )
+    )
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.pending_revisit() is not None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_allowance_spent_while_the_revisit_waits_skips_the_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued; the
+    allowance is spent while the revisit waits for the session's cold
+    integrations, after the idle gates already passed.
+    *Do*: Run the idle revisit check.
+    *Assert*: No revisit turn starts: the allowance is re-checked at
+    injection start, read fresh, and the request is left unclaimed.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+
+    async def spend_while_waiting() -> None:
+        await backend._goal.store.update(
+            lambda goal, accounting: (
+                goal,
+                accounting.model_copy(update={"agent_resumes_used": 3}),
+            )
+        )
+
+    monkeypatch.setattr(backend, "_wait_for_cold_integrations", spend_while_waiting)
+    try:
+        await backend._revisit_goal_if_idle()
+
+        assert started_turns == []
+        assert backend._goal.pending_revisit() is not None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_custom_revisit_prompt_replaces_the_built_in_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal on a config with a custom revisit prompt.
+    *Do*: Run the idle revisit check.
+    *Assert*: The injected turn carries the custom text with the {reason} and
+    {remaining} placeholders substituted.
+    """
+    host, backend = await _a_revisit_backend(
+        tmp_path, goal_block_revisit_prompt="Custom revisit: {reason}, {remaining} left"
+    )
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+
+        [params] = started_turns
+        [block] = params.message
+        assert block.text == "Custom revisit: model, 3 left"
+        assert params.injected is True
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_brace_laden_custom_revisit_prompt_passes_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal on a config whose custom revisit prompt is
+    laden with literal and malformed braces.
+    *Do*: Run the idle revisit check.
+    *Assert*: The injection does not raise: unknown tokens and lone braces
+    pass through verbatim, and {{reason}} deterministically yields {model}.
+    """
+    host, backend = await _a_revisit_backend(
+        tmp_path,
+        goal_block_revisit_prompt=(
+            "lone { and } and {unknown} stay; {{reason}} wraps the reason"
+        ),
+    )
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+
+        [params] = started_turns
+        [block] = params.message
+        assert "lone { and } and {unknown} stay" in block.text
+        assert "{model} wraps the reason" in block.text
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_resume_then_reblock_earns_a_new_revisit_with_less_allowance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal whose revisit turn already fired once.
+    *Do*: The model resumes the goal, blocks it again, and the idle check runs.
+    *Assert*: A second revisit turn starts for the new revision, with the
+    self-resume allowance decremented.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+        await backend._goal.controller.run_tool(
+            "update_goal", {"status": "active"}, call_id="c-resume"
+        )
+        await backend._goal.controller.run_tool(
+            "update_goal", {"status": "blocked"}, call_id="c-reblock"
+        )
+        await backend._revisit_goal_if_idle()
+
+        assert len(started_turns) == 2
+        first, second = (params.message[0].text for params in started_turns)
+        assert "You have 3 self-resume(s) left" in first
+        assert "You have 2 self-resume(s) left" in second
+        assert backend._goal.store.accounting.agent_resumes_used == 1
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_allowance_fires_no_revisit_and_refuses_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A goal with a one-resume allowance whose revisit turn fired
+    and whose allowance the model then spent by resuming.
+    *Do*: The model blocks again, the idle check runs, and the model tries to
+    resume once more.
+    *Assert*: No second revisit turn starts — the durable block notice stands
+    — and the resume attempt is refused with a GoalError.
+    """
+    from vibe.app_server._goal_state import GoalError
+
+    host, backend = await _a_revisit_backend(tmp_path, goal_max_agent_resumes=1)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    try:
+        await backend._revisit_goal_if_idle()
+        await backend._goal.controller.run_tool(
+            "update_goal", {"status": "active"}, call_id="c-resume"
+        )
+        await backend._goal.controller.run_tool(
+            "update_goal", {"status": "blocked"}, call_id="c-reblock"
+        )
+        await backend._revisit_goal_if_idle()
+
+        assert len(started_turns) == 1
+        assert backend._goal.pending_revisit() is None
+        with pytest.raises(GoalError, match="allowance"):
+            await backend._goal.controller.run_tool(
+                "update_goal", {"status": "active"}, call_id="c-resume-2"
+            )
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_two_interleaved_idle_ticks_inject_exactly_one_revisit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§4 concurrency check, variant A: two interleaved idle ticks.
+
+    *Prepare*: A blocked goal with its revisit request queued; both idle
+    ticks are held at the same wait inside ``_start_goal_revisit``, so they
+    race from the same point.
+    *Do*: Release them together.
+    *Assert*: Exactly one revisit turn starts for the (goal_id, revision);
+    the claim log shows one winner and one loser, and the request is
+    consumed.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    claims = _spy_claims(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+
+    arrived = 0
+    both_arrived = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_wait() -> None:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            both_arrived.set()
+        await release.wait()
+
+    monkeypatch.setattr(backend, "_wait_for_cold_integrations", gated_wait)
+    try:
+        ticks = [
+            asyncio.ensure_future(backend._revisit_goal_if_idle()) for _ in range(2)
+        ]
+        await asyncio.wait_for(both_arrived.wait(), timeout=5)
+        release.set()
+        await asyncio.gather(*ticks)
+
+        assert len(_revisit_texts(started_turns)) == 1
+        assert sorted(claims) == [False, True]
+        assert backend._goal.pending_revisit() is None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_user_prompt_queued_mid_race_stands_the_revisit_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§4 concurrency check, variant B: a user prompt queued mid-race.
+
+    *Prepare*: As variant A, but user work appears while both ticks wait.
+    *Do*: Release the ticks, then drain the user work and run one more tick.
+    *Assert*: No revisit turn starts while the user work waits and no claim
+    is taken (zero); once it drains, exactly one revisit fires (one) — never
+    two.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    started_turns = _spy_start_turn(backend, monkeypatch)
+    claims = _spy_claims(backend, monkeypatch)
+    user_work = False
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: user_work)
+    backend._events_subscribed = True
+
+    arrived = 0
+    both_arrived = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_wait() -> None:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            both_arrived.set()
+        await release.wait()
+
+    monkeypatch.setattr(backend, "_wait_for_cold_integrations", gated_wait)
+    try:
+        ticks = [
+            asyncio.ensure_future(backend._revisit_goal_if_idle()) for _ in range(2)
+        ]
+        await asyncio.wait_for(both_arrived.wait(), timeout=5)
+        user_work = True
+        release.set()
+        await asyncio.gather(*ticks)
+
+        assert started_turns == []
+        assert claims == []
+        assert backend._goal.pending_revisit() is not None
+
+        user_work = False
+        await backend._revisit_goal_if_idle()
+
+        assert len(_revisit_texts(started_turns)) == 1
+        assert claims == [True]
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_revisit_that_loses_the_start_race_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A blocked goal with its revisit request queued; the runtime
+    refuses the revisit turn's start with a CONFLICT — a user turn won the
+    race.
+    *Do*: Run the idle revisit check twice.
+    *Assert*: The start was attempted once and never retried: the claim stays
+    marked on CONFLICT, so at most one revisit fires per block transition and
+    the durable block notice stands.
+    """
+    host, backend = await _a_revisit_backend(tmp_path)
+    claims = _spy_claims(backend, monkeypatch)
+    monkeypatch.setattr(backend, "_user_work_waiting", lambda: False)
+    backend._events_subscribed = True
+    attempts: list[Any] = []
+
+    async def refuse(params: Any) -> Any:
+        attempts.append(params)
+        raise SessionBackendError(ProtocolErrorCode.CONFLICT, "user turn won")
+
+    monkeypatch.setattr(backend._session, "start_turn", refuse)
+    try:
+        await backend._revisit_goal_if_idle()
+        await backend._revisit_goal_if_idle()
+
+        assert len(attempts) == 1
+        assert claims == [True]
+        assert backend._goal.pending_revisit() is None
+    finally:
+        await host.shutdown()
